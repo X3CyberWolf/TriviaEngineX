@@ -1,0 +1,45 @@
+/* Preserve the original blue/purple theme. Handle small screens and rendering. */
+.lite-device .quiz-app * { animation:none!important; transition:none!important; scroll-behavior:auto!important; }
+.lite-device .quiz-navbar,.lite-device [role=dialog] { backdrop-filter:none!important; }
+.lite-device .question-time-track { display:none; }
+.quiz-app { min-height:100svh; }
+.quiz-main,.quiz-main :is(section,article,aside,form,fieldset) { min-width:0; }
+.quiz-main :is(h1,h2,h3) { overflow-wrap:anywhere; }
+[data-quiz-card] { content-visibility:auto; contain-intrinsic-size:auto 220px; }
+.quiz-main img { max-width:100%; }
+.question-time-track { position:absolute; inset:0 0 auto; height:8px; overflow:hidden; background:#1e293b; }
+.question-time-fill { height:100%; background:#6366f1; transform-origin:left; animation:question-clock-shrink var(--clock-duration) linear var(--clock-seek,0ms) both; }
+.question-time-fill.is-urgent { background:#f43f5e; }
+@keyframes question-clock-shrink { from { transform:scaleX(1); } to { transform:scaleX(0); } }
+.player-answers button { overflow-wrap:anywhere; }
+.player-answers button>span:last-child { min-width:0; }
+.question-header>div { min-width:0; max-width:100%; flex-wrap:wrap; }
+
+@media(max-width:620px) {
+  .quiz-main input:not([type=file]):not([type=range]),.quiz-main select,.quiz-main textarea { font-size:16px; }
+  .quiz-navbar button,.quiz-main button,.quiz-main label:has(input[type=file]) { min-height:44px; }
+  .quiz-navbar button:has(>svg:only-child) { min-width:44px; }
+  .quiz-navbar>div { padding-left:max(16px,env(safe-area-inset-left)); padding-right:max(16px,env(safe-area-inset-right)); }
+  .quiz-main { padding-bottom:max(48px,env(safe-area-inset-bottom)); }
+  .player-avatar-grid { grid-template-columns:repeat(auto-fit,minmax(40px,1fr)); max-height:160px; }
+  .player-avatar-grid button { width:100%; min-width:40px; }
+  .home-screen>div:first-child form { min-width:0; }
+  .home-screen>div:first-child form input { min-width:0; }
+  .question-header>div:last-child { justify-content:center; gap:12px; }
+  .player-game .player-answers button { min-height:72px; }
+  .quiz-editor>div:first-child { align-items:stretch; }
+}
+
+@media(max-width:360px) {
+  .player-join>div { padding-inline:16px; }
+  .quiz-editor>div:first-child>div:last-child { flex-wrap:wrap; }
+}
+
+@media(prefers-reduced-motion:reduce) {
+  *,*:before,*:after { animation:none!important; transition:none!important; scroll-behavior:auto!important; }
+  .question-time-track { display:none; }
+}
+@media(pointer:coarse) {
+  .quiz-navbar,.quiz-app [role=dialog] { backdrop-filter:none; }
+  .quiz-app button[title^="Kick "] { opacity:1; min-width:40px; min-height:44px; }
+}

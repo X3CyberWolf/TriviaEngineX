@@ -1,0 +1,563 @@
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { WebSocketServer, WebSocket } from 'ws';
+import type { GameRoom, Player, ClientMessage, ServerMessage, AnswerRecord, Quiz } from './src/types/quiz.js';
+import { calculateSpeedPoints } from './src/utils/scoring.js';
+import { BOT_NAMES, FUN_AVATARS } from './src/data/playerOptions.js';
+import { publicPlayer, roomSnapshot } from './src/server/roomSnapshot.js';
+import { installLobbyMusic } from './src/server/lobbyMusic.js';
+import { installQuestionImages } from './src/server/questionImages.js';
+import { validQuiz } from './src/server/validateQuiz.js';
+import { orderQuiz } from './src/utils/quizSections.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const portArgument = process.argv.indexOf('--port');
+const PORT = Number(process.env.PORT ?? (portArgument >= 0 ? process.argv[portArgument + 1] : 3000));
+const app = express();
+app.disable('x-powered-by');
+let questionImages: Awaited<ReturnType<typeof installQuestionImages>>;
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 * 1024, perMessageDeflate: false });
+const rooms = new Map<string, GameRoom>();
+interface ClientMeta {
+  roomCode?: string;
+  playerId?: string;
+  isHost?: boolean;
+  token?: string;
+  alive: boolean;
+}
+const socketMeta = new Map<WebSocket, ClientMeta>();
+const roomClients = new Map<string, Set<WebSocket>>();
+const sessions = new Map<string, Omit<ClientMeta, 'alive'>>();
+const sessionSockets = new Map<string, WebSocket>();
+const botTimers = new Map<string, NodeJS.Timeout[]>();
+const questionTimers = new Map<string, NodeJS.Timeout>();
+const revealTimers = new Map<string, NodeJS.Timeout>();
+const lastActivity = new Map<string, number>();
+const progressTimers = new Map<string, NodeJS.Timeout>();
+let musicStore: Awaited<ReturnType<typeof installLobbyMusic>>;
+
+function send(ws: WebSocket, message: ServerMessage) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ ...message, serverNow: Date.now() }));
+}
+
+function broadcast(code: string, message: ServerMessage, hostMessage?: ServerMessage) {
+  // Encode once per audience; host music details never reach player devices.
+  const serverNow = Date.now();
+  const encoded = JSON.stringify({ ...message, serverNow });
+  const hostEncoded = hostMessage ? JSON.stringify({ ...hostMessage, serverNow }) : encoded;
+  for (const ws of roomClients.get(code) ?? []) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    // Drop broken connections rather than queueing unlimited state on a slow phone.
+    if (ws.bufferedAmount > 4 * 1024 * 1024) {
+      ws.terminate();
+      continue;
+    }
+    ws.send(socketMeta.get(ws)?.isHost ? hostEncoded : encoded);
+  }
+}
+
+function updateRoom(code: string) {
+  const room = rooms.get(code);
+  if (!room) return;
+  broadcast(code, { type: 'ROOM_UPDATED', room: roomSnapshot(room) },
+    { type: 'ROOM_UPDATED', room: roomSnapshot(room, true) });
+  // Only a player's own final history is sent to their device, once at the podium.
+  if (room.status === 'PODIUM') {
+    for (const ws of roomClients.get(code) ?? []) {
+      const id = socketMeta.get(ws)?.playerId;
+      if (id && room.players[id]) send(ws, { type: 'SELF_UPDATED', player: room.players[id] });
+    }
+  }
+}
+
+function attach(ws: WebSocket, meta: ClientMeta, code: string) {
+  if (meta.roomCode && meta.roomCode !== code) detach(ws, meta);
+  meta.roomCode = code;
+  let clients = roomClients.get(code);
+  if (!clients) roomClients.set(code, clients = new Set());
+  clients.add(ws);
+  if (meta.token) {
+    sessions.set(meta.token, { roomCode: code, playerId: meta.playerId, isHost: meta.isHost, token: meta.token });
+    sessionSockets.set(meta.token, ws);
+  }
+  lastActivity.set(code, Date.now());
+}
+
+function detach(ws: WebSocket, meta: ClientMeta) {
+  if (!meta.roomCode) return;
+  roomClients.get(meta.roomCode)?.delete(ws);
+  // An older socket closing must not disconnect a session that already resumed.
+  if (meta.token && sessionSockets.get(meta.token) !== ws) return;
+  const room = rooms.get(meta.roomCode);
+  if (room && meta.playerId && room.players[meta.playerId]) {
+    room.players[meta.playerId].connected = false;
+    broadcast(room.code, { type: 'PLAYER_CONNECTION', playerId: meta.playerId, connected: false });
+  }
+  if (meta.token) sessionSockets.delete(meta.token);
+}
+
+function generateRoomCode() {
+  const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  let code: string;
+  do { code = Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join(''); }
+  while (rooms.has(code));
+  return code;
+}
+
+function clearQuestionTimers(code: string) {
+  clearTimeout(progressTimers.get(code));
+  progressTimers.delete(code);
+  for (const timer of botTimers.get(code) ?? []) clearTimeout(timer);
+  botTimers.delete(code);
+  clearTimeout(questionTimers.get(code));
+  questionTimers.delete(code);
+  clearTimeout(revealTimers.get(code));
+  revealTimers.delete(code);
+}
+
+function progress(room: GameRoom) {
+  // A burst of answers needs one host counter update, never a delay to scoring.
+  if (progressTimers.has(room.code)) return;
+  progressTimers.set(room.code, setTimeout(() => {
+    progressTimers.delete(room.code);
+    if (rooms.get(room.code) !== room || room.status !== 'QUESTION') return;
+  // Only host screens display the crowd's answer counter. Phones need their own ack.
+  const encoded = JSON.stringify({ type: 'ANSWER_PROGRESS', answeredCount: Object.keys(room.answers).length,
+    questionIndex: room.currentQuestionIndex, startedAt: room.questionStartedAt });
+  for (const ws of roomClients.get(room.code) ?? []) {
+    if (socketMeta.get(ws)?.isHost && ws.readyState === WebSocket.OPEN) ws.send(encoded);
+  }
+  }, 50));
+}
+
+function recordAnswer(room: GameRoom, player: Player, optionIndex: number, timeTakenMs: number): AnswerRecord {
+  const question = room.quiz.questions[room.currentQuestionIndex];
+  const isCorrect = optionIndex === question.correctOptionIndex;
+  const result = calculateSpeedPoints(isCorrect, room.settings.speedScoring ? timeTakenMs : 0,
+    question.timeLimit, question.points, player.streak, room.settings.streakBonus);
+  const answer: AnswerRecord = { questionId: question.id, questionText: question.text,
+    optionIndex, timeTakenMs, isCorrect, pointsEarned: result.points };
+  if (question.isBonus) result.points = Math.min(question.points, result.points);
+  answer.pointsEarned = result.points;
+  player.score += result.points;
+  player.streak = isCorrect ? player.streak + 1 : 0;
+  player.highestStreak = Math.max(player.highestStreak, player.streak);
+  player.totalAnswerTimeMs += timeTakenMs;
+  player.answersCount += 1;
+  player.correctAnswersCount = (player.correctAnswersCount || 0) + Number(isCorrect);
+  player.lastAnswer = answer;
+  (player.answerHistory ??= []).push(answer);
+  room.answers[player.id] = answer;
+  progress(room);
+  checkAllAnswered(room);
+  return answer;
+}
+
+function rankPlayers(room: GameRoom) {
+  const sorted = Object.values(room.players).sort((a, b) => b.score - a.score || a.totalAnswerTimeMs - b.totalAnswerTimeMs);
+  sorted.forEach((player, index) => { player.rank = index + 1; });
+  return sorted;
+}
+
+function revealQuestion(code: string) {
+  const room = rooms.get(code);
+  if (!room || room.status !== 'QUESTION') return;
+  clearQuestionTimers(code);
+  room.status = 'REVEAL';
+  rankPlayers(room);
+  updateRoom(code);
+}
+
+function checkAllAnswered(room: GameRoom) {
+  if (!room.settings.autoAdvanceCountdown || revealTimers.has(room.code)) return;
+  const active = Object.values(room.players).filter(player => player.connected || player.isSimulated);
+  if (active.length && active.every(player => room.answers[player.id])) {
+    const startedAt = room.questionStartedAt;
+    revealTimers.set(room.code, setTimeout(() => {
+      if (rooms.get(room.code)?.questionStartedAt === startedAt) revealQuestion(room.code);
+    }, 1200));
+  }
+}
+
+function startQuestion(room: GameRoom, index: number) {
+  clearQuestionTimers(room.code);
+  const question = room.quiz.questions[index];
+  if (!question) return;
+  room.currentQuestionIndex = index;
+  room.status = 'QUESTION';
+  room.questionStartedAt = Date.now();
+  room.timeLimit = question.timeLimit;
+  room.answers = {};
+  updateRoom(room.code);
+  // Server deadlines keep the game moving when the host's tab is backgrounded.
+  questionTimers.set(room.code, setTimeout(() => revealQuestion(room.code), question.timeLimit * 1000));
+  const startedAt = room.questionStartedAt;
+  const timers: NodeJS.Timeout[] = [];
+  for (const bot of Object.values(room.players).filter(p => p.isSimulated)) {
+    const minDelay = Math.min(1200, question.timeLimit * 100);
+    const maxDelay = Math.max(minDelay, question.timeLimit * 1000 - 100);
+    const delay = Math.floor(minDelay + Math.random() * (maxDelay - minDelay));
+    const wrong = question.options.map((_, i) => i).filter(i => i !== question.correctOptionIndex);
+    const option = Math.random() < 0.75 ? question.correctOptionIndex : wrong[Math.floor(Math.random() * wrong.length)];
+    timers.push(setTimeout(() => {
+      if (room.status === 'QUESTION' && room.questionStartedAt === startedAt && !room.answers[bot.id]) {
+        recordAnswer(room, bot, option, Date.now() - startedAt);
+      }
+    }, delay));
+  }
+  botTimers.set(room.code, timers);
+}
+
+function advanceToQuestion(room: GameRoom, index: number) {
+  const question = room.quiz.questions[index];
+  if (!question) { showPodium(room); return; }
+  const section = room.quiz.sections?.find(section => section.id === question.sectionId);
+  if (section && (index === 0 || room.quiz.questions[index - 1].sectionId !== section.id)) {
+    clearQuestionTimers(room.code);
+    room.currentQuestionIndex = index; room.questionStartedAt = 0; room.timeLimit = question.timeLimit;
+    room.answers = {}; room.status = 'SECTION_INTRO';
+    updateRoom(room.code);
+  } else startQuestion(room, index);
+}
+
+function showPodium(room: GameRoom) {
+  clearQuestionTimers(room.code);
+  room.status = 'PODIUM';
+  const players = rankPlayers(room);
+  const count = players.length || 1;
+  const answers = players.reduce((sum, p) => sum + p.answersCount, 0);
+  room.roomAverages = {
+    avgScore: Math.round(players.reduce((sum, p) => sum + p.score, 0) / count),
+    avgAccuracy: answers ? Math.round(players.reduce((sum, p) => sum + (p.correctAnswersCount || 0), 0) / answers * 100) : 0,
+    avgResponseTimeMs: answers ? Math.round(players.reduce((sum, p) => sum + p.totalAnswerTimeMs, 0) / answers) : 0,
+  };
+  updateRoom(room.code);
+}
+
+wss.on('connection', (ws) => {
+  const meta: ClientMeta = { alive: true };
+  socketMeta.set(ws, meta);
+  ws.on('pong', () => { meta.alive = true; });
+  ws.on('error', () => {});
+  ws.on('message', async data => {
+    try {
+      const msg: ClientMessage = JSON.parse(data.toString());
+      if (!msg || typeof msg.type !== 'string') return;
+      if (meta.roomCode) lastActivity.set(meta.roomCode, Date.now());
+      if (msg.type.startsWith('HOST_') && msg.type !== 'HOST_CREATE_ROOM' &&
+          (!meta.isHost || !('roomCode' in msg) || meta.roomCode !== msg.roomCode)) {
+        send(ws, { type: 'ERROR', message: 'Only the host can control this room.' });
+        return;
+      }
+      switch (msg.type) {
+        case 'TIME_SYNC': {
+          if (Number.isFinite(msg.clientSentAt)) send(ws, { type: 'TIME_SYNC', clientSentAt: msg.clientSentAt, serverReceivedAt: Date.now() });
+          break;
+        }
+        case 'HOST_CREATE_ROOM': {
+          if (!validQuiz(msg.quiz)) {
+            send(ws, { type: 'ERROR', message: 'Check your sections, questions and audio settings. Bonus questions need 5,000–10,000 points.' });
+            return;
+          }
+          const code = generateRoomCode();
+          let preparedQuiz: Quiz;
+          try { preparedQuiz = await questionImages.prepareQuiz(code, orderQuiz(msg.quiz)); }
+          catch (error) { questionImages.removeRoom(code); send(ws, { type: 'ERROR', message: error instanceof Error ? error.message : 'Quiz media could not be prepared.' }); return; }
+          if (ws.readyState !== WebSocket.OPEN) { questionImages.removeRoom(code); return; }
+          const previousToken = meta.token;
+          detach(ws, meta);
+          if (previousToken) { sessions.delete(previousToken); sessionSockets.delete(previousToken); }
+          const room: GameRoom = {
+            code, quiz: preparedQuiz, status: 'LOBBY', currentQuestionIndex: -1,
+            questionStartedAt: 0, timeLimit: msg.quiz.questions[0].timeLimit,
+            players: {}, answers: {}, maxPlayers: 60, createdAt: Date.now(),
+            lobbyMusic: null, lobbyMusicPlaying: false,
+            settings: { speedScoring: msg.settings?.speedScoring ?? true,
+              streakBonus: msg.settings?.streakBonus ?? true,
+              autoAdvanceCountdown: msg.settings?.autoAdvanceCountdown ?? true },
+          };
+          rooms.set(code, room);
+          meta.roomCode = undefined;
+          meta.playerId = undefined;
+          meta.isHost = true;
+          meta.token = randomUUID();
+          attach(ws, meta, code);
+          send(ws, { type: 'ROOM_CREATED', roomCode: code, room: roomSnapshot(room, true), resumeToken: meta.token, hostToken: meta.token });
+          break;
+        }
+        case 'RESUME_SESSION': {
+          const session = sessions.get(msg.token);
+          const room = session?.roomCode && rooms.get(session.roomCode);
+          if (!session || !room || (session.playerId && !room.players[session.playerId])) {
+            send(ws, { type: 'SESSION_EXPIRED', message: 'This room is no longer available. Join or host a quiz again.' });
+            return;
+          }
+          const olderSocket = sessionSockets.get(msg.token);
+          Object.assign(meta, session, { alive: true });
+          attach(ws, meta, room.code);
+          if (olderSocket && olderSocket !== ws) olderSocket.close(4001, 'Session resumed');
+          const player = meta.playerId ? room.players[meta.playerId] : undefined;
+          if (player) player.connected = true;
+          const snapshot = roomSnapshot(room, Boolean(meta.isHost));
+          if (player && room.answers[player.id]) snapshot.answers[player.id] = room.answers[player.id];
+          send(ws, { type: 'ROOM_RESUMED', room: snapshot,
+            player: player && (room.status === 'PODIUM' ? player : publicPlayer(player)),
+            hostToken: meta.isHost ? meta.token : undefined });
+          if (player) broadcast(room.code, { type: 'PLAYER_CONNECTION', playerId: player.id, connected: true });
+          break;
+        }
+        case 'PLAYER_JOIN': {
+          const room = rooms.get(String(msg.roomCode).toUpperCase().trim());
+          if (!room) { send(ws, { type: 'JOIN_ERROR', message: 'Room code not found.' }); return; }
+          // A retried join on the same connection must not consume another slot.
+          if (meta.roomCode === room.code && meta.playerId && room.players[meta.playerId]) {
+            send(ws, { type: 'JOIN_SUCCESS', roomCode: room.code, player: publicPlayer(room.players[meta.playerId]),
+              room: roomSnapshot(room, Boolean(meta.isHost)), resumeToken: meta.token!, hostToken: meta.isHost ? meta.token : undefined });
+            return;
+          }
+          if (Object.keys(room.players).length >= room.maxPlayers) {
+            send(ws, { type: 'JOIN_ERROR', message: `Room is full (${room.maxPlayers} players maximum).` }); return;
+          }
+          const keepHost = meta.isHost && meta.roomCode === room.code;
+          if (!keepHost) {
+            const previousToken = meta.token;
+            detach(ws, meta);
+            if (previousToken) { sessions.delete(previousToken); sessionSockets.delete(previousToken); }
+            meta.roomCode = undefined;
+          }
+          const cleanNick = String(msg.nickname || 'Player').trim().slice(0, 16) || 'Player';
+          let nickname = cleanNick;
+          let suffix = 2;
+          while (Object.values(room.players).some(p => p.nickname.toLowerCase() === nickname.toLowerCase())) nickname = `${cleanNick}${suffix++}`;
+          const player: Player = { id: `p_${randomUUID()}`, nickname,
+            avatar: FUN_AVATARS.includes(msg.avatar) ? msg.avatar : FUN_AVATARS[0], score: 0, streak: 0,
+            highestStreak: 0, totalAnswerTimeMs: 0, answersCount: 0, connected: true };
+          room.players[player.id] = player;
+          meta.playerId = player.id;
+          meta.isHost = Boolean(keepHost);
+          if (!keepHost) meta.token = randomUUID();
+          attach(ws, meta, room.code);
+          send(ws, { type: 'JOIN_SUCCESS', roomCode: room.code, player, room: roomSnapshot(room, Boolean(meta.isHost)),
+            resumeToken: meta.token!, hostToken: meta.isHost ? meta.token : undefined });
+          broadcast(room.code, { type: 'PLAYER_JOINED', player });
+          break;
+        }
+        case 'HOST_ADD_BOTS': {
+          const room = rooms.get(msg.roomCode);
+          if (!room || room.status !== 'LOBBY' || !Number.isInteger(msg.count)) return;
+          const count = Math.max(0, Math.min(msg.count, room.maxPlayers - Object.keys(room.players).length));
+          for (let i = 0; i < count; i++) {
+            const names = BOT_NAMES.filter(n => !Object.values(room.players).some(p => p.nickname === n));
+            const player: Player = { id: `bot_${randomUUID()}`,
+              nickname: names[Math.floor(Math.random() * names.length)] || `Bot${Object.keys(room.players).length + 1}`,
+              avatar: FUN_AVATARS[Math.floor(Math.random() * FUN_AVATARS.length)], score: 0, streak: 0,
+              highestStreak: 0, totalAnswerTimeMs: 0, answersCount: 0, isSimulated: true, connected: true };
+            room.players[player.id] = player;
+          }
+          updateRoom(room.code);
+          break;
+        }
+        case 'HOST_REMOVE_BOTS': {
+          const room = rooms.get(msg.roomCode);
+          if (!room || room.status !== 'LOBBY') return;
+          for (const player of Object.values(room.players)) if (player.isSimulated) delete room.players[player.id];
+          updateRoom(room.code);
+          break;
+        }
+        case 'HOST_KICK_PLAYER': {
+          const room = rooms.get(msg.roomCode);
+          if (!room || !room.players[msg.playerId]) return;
+          delete room.players[msg.playerId];
+          delete room.answers[msg.playerId];
+          for (const client of [...(roomClients.get(room.code) ?? [])]) {
+            const info = socketMeta.get(client);
+            if (info?.playerId === msg.playerId) {
+              send(client, { type: 'KICKED', reason: 'You were removed by the room host.' });
+              roomClients.get(room.code)?.delete(client);
+              if (info.token) { sessions.delete(info.token); sessionSockets.delete(info.token); }
+              info.roomCode = undefined; info.playerId = undefined; info.isHost = false; info.token = undefined;
+            }
+          }
+          // A disconnected player's resume token must be revoked too.
+          for (const [token, session] of sessions) if (session.roomCode === room.code && session.playerId === msg.playerId) sessions.delete(token);
+          updateRoom(room.code);
+          if (room.status === 'QUESTION') checkAllAnswered(room);
+          break;
+        }
+        case 'HOST_SET_LOBBY_MUSIC': {
+          const room = rooms.get(msg.roomCode);
+          if (!room || room.status !== 'LOBBY' || !room.lobbyMusic || typeof msg.playing !== 'boolean') return;
+          room.lobbyMusicPlaying = msg.playing;
+          updateRoom(room.code);
+          break;
+        }
+        case 'HOST_START_GAME': {
+          const room = rooms.get(msg.roomCode);
+          if (room?.status === 'LOBBY') advanceToQuestion(room, 0);
+          break;
+        }
+        case 'HOST_BEGIN_SECTION': {
+          const room = rooms.get(msg.roomCode);
+          if (room?.status === 'SECTION_INTRO') startQuestion(room, room.currentQuestionIndex);
+          break;
+        }
+        case 'HOST_NEXT_QUESTION': {
+          const room = rooms.get(msg.roomCode);
+          if (!room || room.status !== 'LEADERBOARD') return;
+          if (room.currentQuestionIndex + 1 >= room.quiz.questions.length) showPodium(room);
+          else advanceToQuestion(room, room.currentQuestionIndex + 1);
+          break;
+        }
+        case 'HOST_REVEAL_QUESTION': revealQuestion(msg.roomCode); break;
+        case 'HOST_SHOW_LEADERBOARD': {
+          const room = rooms.get(msg.roomCode);
+          if (!room || room.status !== 'REVEAL') return;
+          room.status = 'LEADERBOARD'; rankPlayers(room); updateRoom(room.code);
+          break;
+        }
+        case 'HOST_SHOW_PODIUM': {
+          const room = rooms.get(msg.roomCode);
+          if (room && ['REVEAL', 'LEADERBOARD', 'PODIUM'].includes(room.status)) showPodium(room);
+          break;
+        }
+        case 'HOST_RESTART_GAME': {
+          const room = rooms.get(msg.roomCode);
+          if (!room || room.status !== 'PODIUM') return;
+          clearQuestionTimers(room.code);
+          room.status = 'LOBBY'; room.currentQuestionIndex = -1; room.answers = {}; room.questionStartedAt = 0;
+          for (const player of Object.values(room.players)) {
+            Object.assign(player, { score: 0, streak: 0, highestStreak: 0, totalAnswerTimeMs: 0,
+              answersCount: 0, correctAnswersCount: 0, answerHistory: [] });
+            delete player.lastAnswer; delete player.rank;
+          }
+          delete room.roomAverages;
+          updateRoom(room.code);
+          break;
+        }
+        case 'PLAYER_SUBMIT_ANSWER': {
+          if (meta.roomCode !== msg.roomCode || meta.playerId !== msg.playerId) return;
+          const room = rooms.get(msg.roomCode);
+          if (!room || room.status !== 'QUESTION' || room.answers[msg.playerId]) return;
+          const player = room.players[msg.playerId];
+          const question = room.quiz.questions[room.currentQuestionIndex];
+          if (!player || question.id !== msg.questionId || room.questionStartedAt !== msg.questionStartedAt ||
+              !Number.isInteger(msg.optionIndex) || msg.optionIndex < 0 || msg.optionIndex >= question.options.length) return;
+          const elapsed = Date.now() - room.questionStartedAt;
+          if (elapsed >= question.timeLimit * 1000) { revealQuestion(room.code); return; }
+          const answer = recordAnswer(room, player, msg.optionIndex, Math.max(1, elapsed));
+          send(ws, { type: 'ANSWER_ACCEPTED', playerId: player.id, optionIndex: answer.optionIndex,
+            timeTakenMs: answer.timeTakenMs, pointsEarned: answer.pointsEarned, isCorrect: answer.isCorrect,
+            player: publicPlayer(player), answer, startedAt: room.questionStartedAt });
+          break;
+        }
+        case 'LEAVE_ROOM': {
+          if (meta.roomCode !== msg.roomCode) return;
+          const room = rooms.get(msg.roomCode);
+          const id = meta.playerId;
+          detach(ws, meta);
+          if (meta.token) sessions.delete(meta.token);
+          if (room && id && room.status === 'LOBBY') { delete room.players[id]; updateRoom(room.code); }
+          meta.roomCode = undefined; meta.playerId = undefined; meta.isHost = false; meta.token = undefined;
+          break;
+        }
+      }
+    } catch {
+      send(ws, { type: 'ERROR', message: 'The request could not be processed. Please try again.' });
+    }
+  });
+  ws.on('close', () => { detach(ws, meta); socketMeta.delete(ws); });
+});
+
+const heartbeat = setInterval(() => {
+  for (const [ws, meta] of socketMeta) {
+    if (!meta.alive) { ws.terminate(); continue; }
+    meta.alive = false;
+    if (ws.readyState === WebSocket.OPEN) ws.ping();
+  }
+}, 30000);
+heartbeat.unref();
+
+// Expire unused rooms and their audio rather than growing memory and disk forever.
+const cleanup = setInterval(() => {
+  const now = Date.now();
+  for (const [code, room] of rooms) {
+    const idle = now - (lastActivity.get(code) ?? room.createdAt);
+    const connected = roomClients.get(code)?.size ?? 0;
+    if ((connected === 0 && idle > 60 * 60 * 1000) || idle > 6 * 60 * 60 * 1000) {
+      clearQuestionTimers(code);
+      for (const ws of roomClients.get(code) ?? []) {
+        send(ws, { type: 'SESSION_EXPIRED', message: 'This room has expired. Start a new quiz.' });
+        const meta = socketMeta.get(ws);
+        if (meta) { meta.roomCode = undefined; meta.playerId = undefined; meta.isHost = false; meta.token = undefined; }
+      }
+      for (const [token, session] of sessions) {
+        if (session.roomCode === code) { sessions.delete(token); sessionSockets.delete(token); }
+      }
+      rooms.delete(code); roomClients.delete(code); lastActivity.delete(code);
+      questionImages.removeRoom(code);
+      void musicStore?.removeTrack(code);
+    }
+  }
+}, 60000);
+cleanup.unref();
+
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ status: 'ok', version: '1.6.0', activeRooms: rooms.size, timestamp: Date.now() });
+});
+
+async function startServer() {
+  questionImages = await installQuestionImages(app);
+  musicStore = await installLobbyMusic(app, {
+    getRoom: code => rooms.get(code),
+    isHost: (code, token) => { const session = sessions.get(token); return session?.roomCode === code && session.isHost === true; },
+    onChange: code => { lastActivity.set(code, Date.now()); updateRoom(code); },
+  });
+  const isDev = process.env.NODE_ENV === 'development' || (!process.env.NODE_ENV && __filename.endsWith('.ts'));
+  if (isDev) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
+    app.use(vite.middlewares);
+  } else {
+    const dist = path.resolve(__dirname, 'dist');
+    // Serve precompressed assets; compression happens at build time, not during play.
+    app.use((req, res, next) => {
+      if (!['GET', 'HEAD'].includes(req.method) || !/\.(js|css|html|svg|json)$/.test(req.path)) return next();
+      const filename = path.resolve(dist, `.${req.path}`);
+      if (!filename.startsWith(`${dist}${path.sep}`)) return next();
+      res.vary('Accept-Encoding');
+      const encoding = req.acceptsEncodings('br', 'gzip', 'identity');
+      const suffix = encoding === 'br' ? '.br' : encoding === 'gzip' ? '.gz' : '';
+      if (!suffix || !existsSync(filename + suffix)) return next();
+      res.type(path.extname(filename));
+      res.setHeader('Content-Encoding', encoding === 'br' ? 'br' : 'gzip');
+      res.setHeader('Cache-Control', req.path.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache');
+      res.sendFile(filename + suffix);
+    });
+    app.use(express.static(dist, { setHeaders(res, file) {
+      res.setHeader('Cache-Control', file.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache');
+    } }));
+    app.get('*', (_req, res) => { res.setHeader('Cache-Control', 'no-cache'); res.sendFile(path.join(dist, 'index.html')); });
+  }
+  server.listen(PORT, '0.0.0.0', () => {
+    const address = server.address();
+    console.log(`[Xeno's Quiz Engine v1.6.0] Server ready on port ${typeof address === 'object' && address ? address.port : PORT}`);
+  });
+}
+
+function shutdown() {
+  clearInterval(heartbeat); clearInterval(cleanup);
+  for (const code of rooms.keys()) clearQuestionTimers(code);
+  for (const ws of wss.clients) ws.terminate();
+  server.close();
+  void Promise.allSettled([musicStore?.close(), questionImages?.close()]).finally(() => process.exit(0));
+}
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
+startServer().catch(error => { console.error('Failed to start server:', error); process.exit(1); });
