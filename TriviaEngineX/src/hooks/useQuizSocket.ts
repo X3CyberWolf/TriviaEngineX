@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import type { ClientMessage, ServerMessage, GameRoom, Player } from '../types/quiz';
+import type { ClientMessage, ServerMessage, GameRoom, Player, TeamTurn } from '../types/quiz';
 import { serverClock } from '../utils/serverClock';
 
 const SESSION_KEY = 'velocity_session';
@@ -18,10 +18,12 @@ export function useQuizSocket() {
   const pendingJoinRef = useRef<ClientMessage | null>(null);
   const rejectedPayloadRef = useRef<string | null>(null);
   const pendingAnswerRef = useRef<Extract<ClientMessage, { type: 'PLAYER_SUBMIT_ANSWER' }> | null>(null);
+  const pendingTeamLock = useRef<Extract<ClientMessage, { type: 'TEAM_PICK' | 'TEAM_LOCK' }> | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(true);
   const [room, setRoom] = useState<GameRoom | null>(null);
   const [player, setPlayer] = useState<Player | null>(null);
+  const [teamTurn, setTeamTurn] = useState<TeamTurn>();
   const [hostToken, setHostToken] = useState<string | undefined>();
   const [connectionError, setConnectionError] = useState<string | null>(null);
 
@@ -36,7 +38,9 @@ export function useQuizSocket() {
       try { sessionStorage.removeItem(SESSION_KEY); } catch {}
       playerIdRef.current = null;
       pendingAnswerRef.current = null;
+      pendingTeamLock.current = null;
       setHostToken(undefined);
+      setTeamTurn(undefined);
       setRoom(null);
       setPlayer(null);
     }
@@ -52,6 +56,7 @@ export function useQuizSocket() {
         attempts = 0;
         setIsConnecting(false);
         setConnectionError(rejectedPayloadRef.current);
+        ws.send(JSON.stringify({ type: 'ENABLE_COMPACT' }));
         ws.send(JSON.stringify({ type: 'TIME_SYNC', clientSentAt: performance.now() }));
         if (sessionRef.current) {
           // Keep controls disabled until the room has actually been restored.
@@ -83,6 +88,8 @@ export function useQuizSocket() {
             pendingJoinRef.current = null;
             setHostToken(message.hostToken);
             setRoom(message.room);
+            setTeamTurn(undefined);
+            pendingTeamLock.current = null;
             if (message.type === 'JOIN_SUCCESS') {
               playerIdRef.current = message.player.id;
               setPlayer(message.player);
@@ -94,12 +101,20 @@ export function useQuizSocket() {
             setIsConnected(true);
             setHostToken(message.hostToken);
             setRoom(message.room);
+            setTeamTurn(message.teamTurn);
             setPlayer(message.player ?? null);
             playerIdRef.current = message.player?.id ?? null;
             if (pendingJoinRef.current) {
               ws.send(JSON.stringify(pendingJoinRef.current));
               pendingJoinRef.current = null;
             }
+            const lock = pendingTeamLock.current;
+            const turn = message.teamTurn;
+            if (lock && turn && message.player && !turn.locked && turn.captainId === message.player.id &&
+                lock.roomCode === message.room.code && lock.questionStartedAt === turn.startedAt &&
+                lock.questionId === message.room.currentQuestion?.id) {
+              ws.send(JSON.stringify(lock));
+            } else pendingTeamLock.current = null;
             const pending = pendingAnswerRef.current;
             if (pending && message.room.status === 'QUESTION' &&
                 pending.questionStartedAt === message.room.questionStartedAt &&
@@ -108,13 +123,27 @@ export function useQuizSocket() {
             } else {
               pendingAnswerRef.current = null;
             }
+          } else if (message.type === 'TEAM_TURN') {
+            setTeamTurn(message.turn);
+            if (message.turn.locked || message.turn.captainId !== playerIdRef.current) pendingTeamLock.current = null;
+          } else if (message.type === 'ROOM_PATCH') {
+            setRoom(previous => { if (!previous) return previous; const next = {...previous,...message.patch}; for(const key of message.removed) delete (next as Partial<GameRoom>)[key]; return next; });
+            if (message.patch.status && message.patch.status !== 'QUESTION') { setTeamTurn(undefined); pendingTeamLock.current = null; pendingAnswerRef.current = null; }
+            const own = playerIdRef.current && message.patch.players?.[playerIdRef.current]; if (own) setPlayer(own);
           } else if (message.type === 'ROOM_UPDATED') {
-            setRoom(message.room);
+            if (message.room.status !== 'QUESTION') { setTeamTurn(undefined); pendingTeamLock.current = null; }
+            setRoom(previous => {
+              const id=playerIdRef.current;
+              if (id && previous?.status==='QUESTION' && message.room.status==='QUESTION' && previous.questionStartedAt===message.room.questionStartedAt && previous.answers[id]) return {...message.room,answers:{...message.room.answers,[id]:previous.answers[id]}};
+              return message.room;
+            });
             const ownPlayer = playerIdRef.current && message.room.players[playerIdRef.current];
             if (ownPlayer) setPlayer(ownPlayer);
             if (message.room.status !== 'QUESTION') pendingAnswerRef.current = null;
           } else if (message.type === 'PLAYER_JOINED') {
-            setRoom(previous => previous ? { ...previous, players: { ...previous.players, [message.player.id]: message.player } } : previous);
+            setRoom(previous => previous ? { ...previous, players: { ...previous.players, [message.player.id]: message.player },
+              ...(message.team && previous.teams && { teams: { ...previous.teams, [message.team.id]: message.team },
+                availablePartnerIds: [...new Set([...(previous.availablePartnerIds ?? []), message.player.id])] }) } : previous);
           } else if (message.type === 'PLAYER_CONNECTION') {
             setRoom(previous => {
               const target = previous?.players[message.playerId];
@@ -152,6 +181,7 @@ export function useQuizSocket() {
           rejectedPayloadRef.current = 'This quiz is too large to launch. Reattach its photos in the editor to resize them, then try again.';
         }
         setIsConnected(false);
+        setTeamTurn(undefined);
         setIsConnecting(true);
         setConnectionError(rejectedPayloadRef.current || 'Connection lost. Reconnecting to your room…');
         // Exponential backoff with jitter avoids all 60 phones reconnecting at once.
@@ -192,10 +222,12 @@ export function useQuizSocket() {
       rejectedPayloadRef.current = null;
       setConnectionError(null);
     }
+    if (message.type === 'PLAYER_PAIR' || message.type === 'HOST_SET_MODE' || message.type === 'HOST_PAIR_REMAINING' || message.type === 'HOST_START_GAME') setConnectionError(null);
     const ws = socketRef.current;
     if (ws?.readyState === WebSocket.OPEN) {
       if (message.type === 'PLAYER_JOIN' || message.type === 'HOST_CREATE_ROOM') pendingJoinRef.current = message;
       if (message.type === 'PLAYER_SUBMIT_ANSWER') pendingAnswerRef.current = message;
+      if (message.type === 'TEAM_LOCK') pendingTeamLock.current = message;
       ws.send(encoded);
       return true;
     }
@@ -216,11 +248,13 @@ export function useQuizSocket() {
     playerIdRef.current = null;
     pendingJoinRef.current = null;
     pendingAnswerRef.current = null;
+    pendingTeamLock.current = null;
     setHostToken(undefined);
     setRoom(null);
+    setTeamTurn(undefined);
     setPlayer(null);
   }, [room?.code, sendMessage]);
 
-  return { isConnected, isConnecting, room, player, hostToken, leaveRoom,
+  return { isConnected, isConnecting, room, player, teamTurn, hostToken, leaveRoom,
     connectionError, setConnectionError, sendMessage };
 }

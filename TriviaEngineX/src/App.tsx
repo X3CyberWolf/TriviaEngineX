@@ -7,9 +7,10 @@ import React, { lazy, Suspense, useState, useEffect } from 'react';
 import { useQuizSocket, savedQuizSession } from './hooks/useQuizSocket';
 import { Quiz } from './types/quiz';
 import { loadQuizCollection } from './data/loadQuizCollection';
-import { saveCustomQuizzes } from './data/customQuizStorage';
+import { saveCustomQuiz, readCustomQuiz, quizMetadata } from './data/customQuizStorage';
 import { scheduleIdle } from './utils/scheduleIdle';
 import { loadOptionalFonts } from './utils/devicePreferences';
+import { AudienceDisplay, SeriesTable } from './components/AudienceDisplay';
 import { Navbar } from './components/Navbar';
 const SectionIntro = lazy(() => import('./components/SectionIntro').then(module => ({ default: module.SectionIntro })));
 const HomeHero = lazy(() => import('./components/HomeHero').then(module => ({ default: module.HomeHero })));
@@ -28,8 +29,14 @@ const DualSimulator = lazy(() => import('./components/DualSimulator').then(modul
 type ViewMode = 'home' | 'host' | 'player' | 'builder' | 'split';
 
 export default function App() {
+  const audienceCode = new URLSearchParams(location.search).get('audience');
+  return audienceCode ? <AudienceDisplay code={audienceCode}/> : <MainApp/>;
+}
+function MainApp() {
   const [view, setView] = useState<ViewMode>(() => savedQuizSession()?.role ?? (new URLSearchParams(location.search).has('pin') ? 'player' : 'home'));
   const [quizzes, setQuizzes] = useState<Quiz[]>([]);
+  const [quizSearch, setQuizSearch] = useState('');
+  const [activeHostQuiz, setActiveHostQuiz] = useState<Quiz|null>(null);
   const [quizzesReady, setQuizzesReady] = useState(false);
   const [hostingProgress, setHostingProgress] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -51,6 +58,7 @@ export default function App() {
   const {
     room,
     player,
+    teamTurn,
     hostToken,
     leaveRoom,
     isConnected,
@@ -64,11 +72,22 @@ export default function App() {
     return scheduleIdle(() => { void (hostToken ? loadHostQuestion() : loadPlayerGame()).catch(() => {}); });
   }, [room?.code, room?.status, hostToken]);
 
+  const getFullQuiz = async (quiz: Quiz): Promise<Quiz> => { if (!quiz.isCustom || quiz.questions.length) return quiz; const full = await readCustomQuiz(quiz.id); if (!full) throw new Error('Saved quiz was not found.'); return full; };
+  useEffect(() => { if (!hostToken || !room?.quiz.id) return; let active=true; const id=room.quiz.id; if (activeHostQuiz?.id===id) return; readCustomQuiz(id).then(q=>{if(active&&q)setActiveHostQuiz(q);});return()=>{active=false;}; },[hostToken,room?.quiz.id,activeHostQuiz?.id]);
+  const handleSeriesQuiz = async (quiz: Quiz) => {
+    if (!room || hostingProgress) return;
+    setHostingProgress('Preparing next series quiz…');
+    try { quiz = await getFullQuiz(quiz); setActiveHostQuiz(quiz); const { prepareQuizImages } = await import('./utils/questionImages'); const { prepareQuizAudio } = await import('./utils/questionAudio');
+      const prepared = await prepareQuizAudio(await prepareQuizImages(quiz, () => {}), () => {});
+      sendMessage({ type: 'HOST_NEXT_QUIZ', roomCode: room.code, quiz: prepared });
+    } catch (e) { setConnectionError(e instanceof Error ? e.message : 'Could not prepare quiz'); } finally { setHostingProgress(null); }
+  };
   const handleHostQuiz = async (quizToHost: Quiz, targetView: 'host' | 'split' = 'host') => {
     if (hostingProgress) return;
     setHostingProgress('Preparing your quiz…');
     setConnectionError(null);
     try {
+      quizToHost = await getFullQuiz(quizToHost); setActiveHostQuiz(quizToHost);
       const { prepareQuizImages } = await import('./utils/questionImages');
       const images = await prepareQuizImages(quizToHost, (done, total) => setHostingProgress(`Uploading question and cover images: ${done} / ${total}…`));
       const { prepareQuizAudio } = await import('./utils/questionAudio');
@@ -111,12 +130,10 @@ export default function App() {
     if (savingQuiz) return;
     setSavingQuiz(true);
     setSaveError(null);
-    const updated = [newQuiz, ...quizzes.filter((q) => q.id !== newQuiz.id)];
-    setQuizzes(updated);
-    setQuizzesReady(true);
+    const updated = [quizMetadata(newQuiz), ...quizzes.filter((q) => q.id !== newQuiz.id)];
     try {
-      const customOnly = updated.filter((q) => q.isCustom);
-      await saveCustomQuizzes(customOnly);
+      await saveCustomQuiz(newQuiz);
+      setQuizzes(updated); setQuizzesReady(true);
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : 'The quiz could not be saved. Please try again.');
       return;
@@ -142,7 +159,7 @@ export default function App() {
           <HomeHero
             quizzes={quizzes}
             onHostQuiz={handleHostQuiz}
-            onEditQuiz={quiz => { setEditingQuiz(quiz); setSaveError(null); setView('builder'); }}
+            onEditQuiz={async quiz => { try { setEditingQuiz(await getFullQuiz(quiz)); setSaveError(null); setView('builder'); } catch(e) {setConnectionError(e instanceof Error?e.message:'Cannot load quiz');} }}
             onJoinWithPin={handleJoinWithPin}
             onCreateQuiz={() => {
               setEditingQuiz(null);
@@ -165,7 +182,8 @@ export default function App() {
                 </p>
                 <div className="flex flex-col gap-2.5 w-full mt-4">
                   {!quizzesReady && <p role="status">Loading quizzes…</p>}
-                  {quizzes.slice(0, 3).map((q) => (
+                  <input className="bg-slate-900 border rounded p-3" aria-label="Search quizzes" placeholder="Search all quizzes" value={quizSearch} onChange={e => setQuizSearch(e.target.value)} />
+                  {quizzes.filter(q => `${q.title} ${q.category}`.toLowerCase().includes(quizSearch.toLowerCase())).map((q) => (
                     <button
                       key={q.id}
                       onClick={() => handleHostQuiz(q)}
@@ -173,7 +191,7 @@ export default function App() {
                     >
                       <div>
                         <p className="text-sm font-bold text-white">{q.title}</p>
-                        <p className="text-xs text-slate-400">{q.questions.length} Questions</p>
+                        <p className="text-xs text-slate-400">{q.questionCount ?? q.questions.length} Questions</p>
                       </div>
                       <span className="text-xs font-bold text-indigo-400">Launch →</span>
                     </button>
@@ -182,8 +200,17 @@ export default function App() {
               </div>
             ) : (
               <>
+                <div className="flex flex-wrap gap-3 p-3 justify-center">
+                  <a className="underline" target="_blank" rel="noopener" href={`?audience=${room.code}`}>Open audience display</a>
+                  {room.status === 'LOBBY' && <label><input type="checkbox" checked={Boolean(room.settings.rapidFire)} onChange={e => sendMessage({type:'HOST_RAPID',roomCode:room.code,enabled:e.target.checked})}/> Rapid Fire (2s reveal, standings every 3 questions)</label>}
+                  {room.settings.rapidFire && <button onClick={() => sendMessage({type:'HOST_PAUSE_RAPID',roomCode:room.code,paused:!room.rapidPaused})}>{room.rapidPaused ? 'Resume Rapid Fire' : 'Pause for explanation'}</button>}
+                  {['REVEAL','LEADERBOARD'].includes(room.status) && !room.voidReason && <button className="text-rose-300" onClick={() => {const reason = window.prompt('Why void this question?'); if(reason?.trim()) sendMessage({type:'HOST_VOID',roomCode:room.code,reason});}}>Void question</button>}
+                  {room.voidReason && <p>Voided: {room.voidReason}</p>}
+                  {room.status === 'PODIUM' && <><select aria-label="Next series quiz" value="" onChange={e => { const quiz = quizzes.find(q => q.id === e.target.value); if (quiz) void handleSeriesQuiz(quiz); }}><option value="">Continue series with quiz…</option>{quizzes.map(q => <option key={q.id} value={q.id}>{q.title}</option>)}</select><SeriesTable room={room}/></>}
+                </div>
                 {room.status === 'LOBBY' && (
                   <HostLobby
+                    sendMessage={sendMessage}
                     room={room}
                     hostToken={hostToken}
                     onSetMusicPlaying={(playing) => sendMessage({ type: 'HOST_SET_LOBBY_MUSIC', roomCode: room.code, playing })}
@@ -208,7 +235,7 @@ export default function App() {
                   <HostQuestion
                     room={room}
                     hostToken={hostToken}
-                    localAudio={quizzes.find(quiz => quiz.id === room.quiz.id)?.questions.find(question => question.id === room.currentQuestion?.id)?.audio}
+                    localAudio={(activeHostQuiz?.id === room.quiz.id ? activeHostQuiz : quizzes.find(quiz => quiz.id === room.quiz.id))?.questions.find(question => question.id === room.currentQuestion?.id)?.audio}
                     onRevealQuestion={() =>
                       sendMessage({ type: 'HOST_REVEAL_QUESTION', roomCode: room.code })
                     }
@@ -238,6 +265,7 @@ export default function App() {
 
                 {room.status === 'PODIUM' && (
                   <HostPodium
+                    hostToken={hostToken}
                     room={room}
                     onRestart={() =>
                       sendMessage({ type: 'HOST_RESTART_GAME', roomCode: room.code })
@@ -258,6 +286,8 @@ export default function App() {
           <div className="w-full">
             {player && room ? (
               <PlayerGame
+                teamTurn={teamTurn}
+                sendMessage={sendMessage}
                 room={room}
                 player={player}
                 onSubmitAnswer={handlePlayerSubmitAnswer}
@@ -309,11 +339,13 @@ export default function App() {
               </div>
             ) : (
               <DualSimulator
+                teamTurn={teamTurn}
+                sendMessage={sendMessage}
                 room={room}
                 hostToken={hostToken}
                 onSetMusicPlaying={(playing) => sendMessage({ type: 'HOST_SET_LOBBY_MUSIC', roomCode: room.code, playing })}
                 player={player}
-                localAudio={quizzes.find(quiz => quiz.id === room.quiz.id)?.questions.find(question => question.id === room.currentQuestion?.id)?.audio}
+                localAudio={(activeHostQuiz?.id === room.quiz.id ? activeHostQuiz : quizzes.find(quiz => quiz.id === room.quiz.id))?.questions.find(question => question.id === room.currentQuestion?.id)?.audio}
                 onBeginSection={() => sendMessage({ type: 'HOST_BEGIN_SECTION', roomCode: room.code })}
                 onStartGame={() =>
                   sendMessage({ type: 'HOST_START_GAME', roomCode: room.code })

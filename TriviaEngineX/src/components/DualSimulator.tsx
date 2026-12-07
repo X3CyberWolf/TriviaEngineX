@@ -1,6 +1,6 @@
 import React from 'react';
 import { SectionIntro } from './SectionIntro';
-import { GameRoom, Player, QuestionAudio } from '../types/quiz';
+import type { ClientMessage, GameRoom, Player, QuestionAudio, TeamTurn } from '../types/quiz';
 import { HostLobby } from './HostView/HostLobby';
 import { HostQuestion } from './HostView/HostQuestion';
 import { HostReveal } from './HostView/HostReveal';
@@ -11,6 +11,8 @@ import { PlayerJoin } from './PlayerView/PlayerJoin';
 
 interface DualSimulatorProps {
   room: GameRoom;
+  teamTurn?: TeamTurn;
+  sendMessage: (message: ClientMessage) => boolean;
   hostToken?: string;
   localAudio?: QuestionAudio;
   onSetMusicPlaying?: (playing: boolean) => void;
@@ -34,6 +36,8 @@ interface DualSimulatorProps {
 export const DualSimulator: React.FC<DualSimulatorProps> = ({
   room,
   hostToken,
+  teamTurn,
+  sendMessage,
   localAudio,
   onSetMusicPlaying,
   player,
@@ -75,6 +79,7 @@ export const DualSimulator: React.FC<DualSimulatorProps> = ({
 
           {room.status === 'LOBBY' && (
             <HostLobby
+              sendMessage={sendMessage}
               room={room}
               hostToken={hostToken}
               onSetMusicPlaying={onSetMusicPlaying}
@@ -104,7 +109,7 @@ export const DualSimulator: React.FC<DualSimulatorProps> = ({
           )}
 
           {room.status === 'PODIUM' && (
-            <HostPodium room={room} onRestart={onRestart} onNewQuiz={onNewQuiz} />
+            <HostPodium hostToken={hostToken} room={room} onRestart={onRestart} onNewQuiz={onNewQuiz} />
           )}
         </div>
 
@@ -117,6 +122,8 @@ export const DualSimulator: React.FC<DualSimulatorProps> = ({
 
           {player ? (
             <PlayerGame
+              sendMessage={sendMessage}
+              teamTurn={teamTurn}
               room={room}
               player={player}
               onSubmitAnswer={onSubmitAnswer}

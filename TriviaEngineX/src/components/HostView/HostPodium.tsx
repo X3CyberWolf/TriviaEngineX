@@ -2,17 +2,33 @@ import React, { useEffect, useState, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import { isLowResourceDevice } from '../../utils/devicePreferences';
 import { GameRoom, Player } from '../../types/quiz';
+import { entryLabel, rankedEntries } from '../../utils/teams';
 import { sound } from '../../utils/sound';
 import { Trophy, RotateCcw, Zap, Flame, Users, ChevronDown, ChevronUp, Sparkles } from 'lucide-react';
 import { formatScore, formatTimeTaken } from '../../utils/scoring';
 
 interface HostPodiumProps {
   room: GameRoom;
+  hostToken?: string;
   onRestart: () => void;
   onNewQuiz: () => void;
 }
 
-export const HostPodium: React.FC<HostPodiumProps> = ({ room, onRestart, onNewQuiz }) => {
+export const HostPodium: React.FC<HostPodiumProps> = ({ room, hostToken, onRestart, onNewQuiz }) => {
+  const [reportError, setReportError] = useState('');
+  const downloadReport = async () => {
+    if (!hostToken) return;
+    setReportError('');
+    try {
+      const response = await fetch('/api/rooms/' + room.code + '/calibration', { headers: { 'X-Host-Token': hostToken } });
+      if (!response.ok) throw new Error();
+      const href = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = href; link.download = 'EngineX-' + room.code + '-match.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+    } catch { setReportError('Match data could not be downloaded. Try again before restarting.'); }
+  };
   const [showFullTable, setShowFullTable] = useState(false);
 
   const burstTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -25,7 +41,8 @@ export const HostPodium: React.FC<HostPodiumProps> = ({ room, onRestart, onNewQu
     confetti.reset();
   };
 
-  const sortedPlayers = Object.values(room.players).sort((a, b) => b.score - a.score);
+  const inactive = rankedEntries(room).filter(p=>!p.answersCount);
+  const sortedPlayers = rankedEntries(room).filter(p=>p.answersCount>0);
   const first = sortedPlayers[0];
   const second = sortedPlayers[1];
   const third = sortedPlayers[2];
@@ -110,8 +127,9 @@ export const HostPodium: React.FC<HostPodiumProps> = ({ room, onRestart, onNewQu
           Quiz Victory Podium
         </h1>
         <p className="text-sm text-slate-400">
-          {room.quiz.title} · {sortedPlayers.length} Total Competitors
+          {room.quiz.title} · {sortedPlayers.length} Active Competitors · Tie-break: lower total answer time
         </p>
+        {inactive.length>0 && <div>No timed answers (inactive): {inactive.map(p=>p.nickname).join(', ')}</div>}
       </div>
 
       {/* 3D Olympic Podium Steps */}
@@ -231,7 +249,7 @@ export const HostPodium: React.FC<HostPodiumProps> = ({ room, onRestart, onNewQu
           <div className="flex items-center gap-2">
             <Users className="w-4 h-4 text-indigo-400" />
             <span className="text-xs font-bold text-white uppercase tracking-wider">
-              Complete Arena Rankings ({sortedPlayers.length} Players)
+              Complete Arena Rankings ({sortedPlayers.length} {room.teams ? 'Entries' : 'Players'})
             </span>
           </div>
           {showFullTable ? (
@@ -247,7 +265,7 @@ export const HostPodium: React.FC<HostPodiumProps> = ({ room, onRestart, onNewQu
               <thead className="bg-slate-950/80 text-[11px] uppercase tracking-wider text-slate-400 sticky top-0">
                 <tr>
                   <th className="py-2.5 px-4">Rank</th>
-                  <th className="py-2.5 px-4">Player</th>
+                  <th className="py-2.5 px-4">{room.teams ? 'Entry' : 'Player'}</th>
                   <th className="py-2.5 px-4 text-right">Avg Time</th>
                   <th className="py-2.5 px-4 text-right">Max Streak</th>
                   <th className="py-2.5 px-4 text-right">Final Score</th>
@@ -259,7 +277,8 @@ export const HostPodium: React.FC<HostPodiumProps> = ({ room, onRestart, onNewQu
                     <td className="py-2 px-4 font-bold tabular-nums">#{idx + 1}</td>
                     <td className="py-2 px-4 font-medium flex items-center gap-1.5">
                       <span>{p.avatar}</span>
-                      <span className="truncate max-w-[140px] text-white">{p.nickname}</span>
+                      <span className="truncate max-w-[160px] text-white">{p.nickname}</span>
+                      {room.teams && <span className="text-slate-400">{entryLabel(room, p)}</span>}
                     </td>
                     <td className="py-2 px-4 text-right font-mono text-slate-400">
                       {p.answersCount > 0
@@ -279,6 +298,12 @@ export const HostPodium: React.FC<HostPodiumProps> = ({ room, onRestart, onNewQu
           </div>
         )}
       </div>
+
+      {room.teams && hostToken && <div className="text-center">
+        <button type="button" className="rounded-xl border border-indigo-500/50 bg-indigo-500/10 px-4 py-2 text-sm font-semibold text-indigo-200"
+          onClick={downloadReport}>Download match data</button>
+        {reportError && <p role="alert" className="mt-2 text-xs text-amber-300">{reportError}</p>}
+      </div>}
 
       {/* Action Buttons */}
       <div className="flex flex-col sm:flex-row items-center justify-center gap-3">

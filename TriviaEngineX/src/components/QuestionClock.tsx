@@ -14,7 +14,7 @@ interface QuestionClockProps {
 export const QuestionClock = memo(function QuestionClock({ startedAt, timeLimit, host = false, onExpire }: QuestionClockProps) {
   const expireRef = useRef(onExpire);
   expireRef.current = onExpire;
-  const remaining = () => Math.max(0, Math.ceil((startedAt + timeLimit * 1000 - getServerNow()) / 1000));
+  const remaining = () => Math.min(timeLimit, Math.max(0, Math.ceil((startedAt + timeLimit * 1000 - getServerNow()) / 1000)));
   const [seconds, setSeconds] = useState(remaining);
   const barRef = useRef<HTMLDivElement>(null);
 
@@ -26,7 +26,7 @@ export const QuestionClock = memo(function QuestionClock({ startedAt, timeLimit,
       clearTimeout(timer);
       if (document.hidden) return;
       const left = Math.max(0, deadline - getServerNow());
-      const second = Math.ceil(left / 1000);
+      const second = Math.min(timeLimit, Math.ceil(left / 1000));
       setSeconds(second);
       if (host && second !== lastSecond && lastSecond >= 0 && second > 0) {
         if (second <= 5) sound.playUrgentTick();

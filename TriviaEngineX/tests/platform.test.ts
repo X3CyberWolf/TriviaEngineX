@@ -49,7 +49,12 @@ class Client {
     clients.push(this);
   }
   async ready() { if (this.socket.readyState !== WebSocket.OPEN) await once(this.socket, 'open'); return this; }
-  send(message: unknown) { this.socket.send(JSON.stringify(message)); }
+  send(message: unknown) {
+    const m = message as {type?:string;questionStartedAt?:number};
+    const delay = ['PLAYER_SUBMIT_ANSWER','TEAM_PICK','TEAM_LOCK'].includes(m.type ?? '') ? Math.max(0,(m.questionStartedAt ?? 0)-Date.now()+5) : 0;
+    if(delay) setTimeout(()=>{if(this.socket.readyState===WebSocket.OPEN)this.socket.send(JSON.stringify(message));},delay);
+    else this.socket.send(JSON.stringify(message));
+  }
   wait(predicate: (message: any) => boolean, from = 0, timeout = 5000): Promise<any> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.listeners.delete(check); reject(new Error('Timed out waiting for game event')); }, timeout);
@@ -495,3 +500,245 @@ test('production serves compressed assets with immutable caching and fresh HTML'
   assert.equal(Number(response.headers.get('content-length')), disk.length);
   assert.equal((await fetch(origin + '/api/health')).status, 200);
 });
+
+async function act(client: Client, message: Record<string, unknown>, expected: (m: any) => boolean) {
+  const cursor = client.messages.length;
+  client.send(message);
+  return client.wait(expected, cursor);
+}
+
+test('mixed competition shares a private draft, one lock and one score; mirrors copy every change', async () => {
+  const { client: h, created } = await host(quiz(2));
+  const roomCode = created.roomCode;
+  await act(h, { type: 'HOST_SET_MODE', roomCode, mode: 'mixed' }, m => m.room?.settings.mode === 'mixed');
+  const a = await join(roomCode, 'Alpha'), b = await join(roomCode, 'Beta'), solo = await join(roomCode, 'Solo');
+  const aid = a.joined.player.id, bid = b.joined.player.id, sid = solo.joined.player.id;
+  await act(a.client, { type: 'PLAYER_PAIR', roomCode, action: 'invite', partnerId: bid },
+    m => m.room && Object.values(m.room.teams).some((t: any) => t.invitedPlayerId === bid));
+  const formed = await act(b.client, { type: 'PLAYER_PAIR', roomCode, action: 'accept', partnerId: aid },
+    m => m.room && Object.values(m.room.teams).some((t: any) => t.memberIds.length === 2));
+  const duo: any = Object.values(formed.room.teams).find((t: any) => t.memberIds.includes(aid));
+  const mirror: any = Object.values(formed.room.teams).find((t: any) => t.memberIds.includes(sid));
+  assert.equal(Object.keys(formed.room.players).length, 3);
+  assert.equal(Object.keys(formed.room.teams).length, 2);
+  const q1 = await act(h, { type: 'HOST_START_GAME', roomCode }, m => m.room?.status === 'QUESTION');
+  const base = { roomCode, questionId: 'q0', questionStartedAt: q1.room.questionStartedAt };
+  const wantTurn = (m: any) => m.type === 'TEAM_TURN';
+  const turn = await a.client.wait(wantTurn);
+  assert.equal(turn.turn.captainId, aid);
+  await act(b.client, { ...base, type: 'TEAM_PICK', optionIndex: 2 }, m => m.turn?.picks[bid] === 2);
+  const denied = await act(b.client, { ...base, type: 'TEAM_LOCK', optionIndex: 2 }, wantTurn);
+  assert.equal(denied.turn.locked, undefined);
+  for (const optionIndex of [2, 1, 0]) {
+    const s = await act(solo.client, { ...base, type: 'TEAM_PICK', optionIndex }, m => m.turn?.picks[sid] === optionIndex);
+    assert.equal(s.turn.mirrorOptionIndex, optionIndex);
+    assert.equal(Object.keys(s.turn.picks).length, 1);
+    assert.equal(s.turn.locked, undefined);
+  }
+  await act(a.client, { ...base, type: 'TEAM_PICK', optionIndex: 0 }, m => m.turn?.picks[aid] === 0);
+  const receipt = await act(a.client, { ...base, type: 'TEAM_LOCK', optionIndex: 0 }, m => m.turn?.locked);
+  assert.deepEqual(Object.keys(receipt.turn.locked).sort(), ['optionIndex', 'timeTakenMs']);
+  const duplicate = await act(a.client, { ...base, type: 'TEAM_LOCK', optionIndex: 0 }, wantTurn);
+  assert.deepEqual(receipt.turn.locked, duplicate.turn.locked);
+  await b.client.wait(m => m.turn?.locked?.optionIndex === 0);
+  await act(solo.client, { ...base, type: 'TEAM_LOCK', optionIndex: 0 }, m => m.turn?.locked);
+  assert.ok(solo.client.messages.filter(wantTurn).every(m => m.turn.teamId === mirror.id));
+  assert.ok(h.messages.every(m => m.type !== 'TEAM_TURN'));
+  assert.equal((await h.wait(m => m.type === 'ANSWER_PROGRESS' && m.answeredCount === 2)).answeredCount, 2);
+  const resumed = await new Client().ready();
+  const restored = await act(resumed, { type: 'RESUME_SESSION', token: b.joined.resumeToken }, m => m.type === 'ROOM_RESUMED');
+  assert.deepEqual(restored.room.answers, {});
+  assert.equal(restored.room.teams[duo.id].score, 0);
+  assert.equal((await resumed.wait(wantTurn)).turn.locked.optionIndex, 0);
+  const reveal = (await act(h, { type: 'HOST_REVEAL_QUESTION', roomCode }, m => m.room?.status === 'REVEAL')).room;
+  assert.equal(Object.keys(reveal.answers).length, 2);
+  assert.equal(reveal.teams[duo.id].score, reveal.answers[duo.id].pointsEarned);
+  assert.equal(reveal.teams[duo.id].answersCount, 1);
+  assert.equal(reveal.teams[duo.id].streak, 1);
+  assert.equal(reveal.players[aid].score, 0);
+  await act(h, { type: 'HOST_SHOW_LEADERBOARD', roomCode }, m => m.room?.status === 'LEADERBOARD');
+  const q2 = (await act(h, { type: 'HOST_NEXT_QUESTION', roomCode }, m => m.room?.status === 'QUESTION')).room;
+  const newTurn = await a.client.wait(m => m.turn?.startedAt === q2.questionStartedAt);
+  assert.equal(newTurn.turn.captainId, bid);
+  assert.deepEqual(newTurn.turn.picks, {});
+  resumed.socket.terminate();
+  await a.client.wait(m => m.turn?.startedAt === q2.questionStartedAt && m.turn.captainId === aid);
+  a.client.send({ ...base, type: 'TEAM_LOCK', optionIndex: 0 });
+  const q2Base = { roomCode, questionId: 'q1', questionStartedAt: q2.questionStartedAt };
+  await act(a.client, { ...q2Base, type: 'TEAM_PICK', optionIndex: 1 }, m => m.turn?.picks[aid] === 1);
+  await act(a.client, { ...q2Base, type: 'TEAM_LOCK', optionIndex: 1 }, m => m.turn?.locked);
+  const reveal2 = (await act(h, { type: 'HOST_REVEAL_QUESTION', roomCode }, m => m.room?.status === 'REVEAL')).room;
+  assert.equal(reveal2.teams[duo.id].streak, 2);
+  assert.equal(reveal2.teams[mirror.id].streak, 0);
+  assert.equal(Object.keys(reveal2.answers).length, 1);
+  const endpoint = origin + '/api/rooms/' + roomCode + '/calibration';
+  const headers = { 'X-Host-Token': created.hostToken };
+  assert.equal((await fetch(endpoint, { headers })).status, 409);
+  const podium = (await act(h, { type: 'HOST_SHOW_PODIUM', roomCode }, m => m.room?.status === 'PODIUM')).room;
+  assert.equal(podium.teams[duo.id].rank, 1);
+  assert.equal(podium.teams[duo.id].answerHistory, undefined);
+  const summary = await a.client.wait(m => m.type === 'SELF_UPDATED');
+  assert.equal(summary.player.id, aid);
+  assert.equal(summary.player.answerHistory.length, 2);
+  assert.equal((await fetch(endpoint, { headers: { 'X-Host-Token': a.joined.resumeToken } })).status, 403);
+  const report = await (await fetch(endpoint, { headers })).json();
+  assert.equal(report.multiplier, 1);
+  assert.equal(report.rounds.length, 2);
+  const observed = report.rounds[0].entries.find((e: any) => e.teamId === mirror.id);
+  assert.equal(observed.members.length, 1);
+  assert.equal(observed.members[0].pick.firstOption, 2);
+  assert.equal(observed.members[0].pick.changes, 2);
+  assert.equal(observed.rawPoints, observed.adjustedPoints);
+  assert.equal(report.rounds[1].entries.find((e: any) => e.teamId === mirror.id).final, null);
+  const reset = (await act(h, { type: 'HOST_RESTART_GAME', roomCode }, m => m.room?.status === 'LOBBY')).room;
+  assert.deepEqual(reset.teams[duo.id].memberIds, [aid, bid]);
+  assert.equal(reset.teams[duo.id].score, 0);
+});
+
+test('duo lobby supports quick matching, leaving, host pairing and frozen rosters during play', async () => {
+  const { client: h, created } = await host(quiz(1));
+  const roomCode = created.roomCode;
+  await act(h, { type: 'HOST_SET_MODE', roomCode, mode: 'duo' }, m => m.room?.settings.mode === 'duo');
+  const a = await join(roomCode, 'A'), b = await join(roomCode, 'B'), c = await join(roomCode, 'C');
+  await act(a.client, { type: 'PLAYER_PAIR', roomCode, action: 'match' }, m => m.room && Object.values(m.room.teams).some((t: any) => t.lookingForPartner));
+  const together = await act(b.client, { type: 'PLAYER_PAIR', roomCode, action: 'match' },
+    m => m.room && Object.values(m.room.teams).some((t: any) => t.memberIds.includes(a.joined.player.id) && t.memberIds.includes(b.joined.player.id)));
+  assert.equal(Object.keys(together.room.teams).length, 2);
+  await act(h, { type: 'HOST_START_GAME', roomCode }, m => m.type === 'ERROR');
+  const left = await act(a.client, { type: 'PLAYER_PAIR', roomCode, action: 'leave' }, m => m.room && Object.keys(m.room.teams).length === 3);
+  assert.equal(Object.keys(left.room.teams).length, 3);
+  await act(h, { type: 'HOST_KICK_PLAYER', roomCode, playerId: c.joined.player.id }, m => m.room && !m.room.players[c.joined.player.id]);
+  await act(h, { type: 'HOST_PAIR_REMAINING', roomCode }, m => m.room && Object.keys(m.room.teams).length === 1);
+  await act(h, { type: 'HOST_START_GAME', roomCode }, m => m.room?.status === 'QUESTION');
+  const late = await join(roomCode, 'Late');
+  assert.equal(late.joined.type, 'JOIN_ERROR');
+});
+
+for (const mode of ['classic', 'mixed', 'duo'] as const) {
+  test(mode + ' fill bots meet fixed targets including zero, full marks and individual overrides', async () => {
+    const size = 5;
+    const { client: h, created } = await host(quiz(size));
+    const roomCode = created.roomCode;
+    const updated = (m: any) => m.type === 'ROOM_UPDATED';
+    await act(h, { type: 'HOST_SET_MODE', roomCode, mode }, updated);
+    await act(h, { type: 'HOST_SET_BOT_TARGET', roomCode, target: 2 }, updated);
+    const setup = (await act(h, { type: 'HOST_ADD_BOTS', roomCode, count: 3 }, updated)).room;
+    const ids = Object.keys(setup.players);
+    await act(h, { type: 'HOST_SET_BOT_TARGET', roomCode, playerId: ids[0], target: 0 }, updated);
+    await act(h, { type: 'HOST_SET_BOT_TARGET', roomCode, playerId: ids[1], target: size }, updated);
+    await act(h, { type: 'HOST_SET_BOT_TARGET', roomCode, target: size + 1 }, m => m.type === 'ERROR');
+    const spectator = await join(roomCode, 'Observer');
+    if (mode === 'duo') {
+      await join(roomCode, 'Partner');
+      await act(h, { type: 'HOST_PAIR_REMAINING', roomCode }, m => m.room && Object.values(m.room.teams).some((t: any) => t.memberIds.length === 2));
+    }
+    assert.equal(spectator.joined.room.settings.botCorrectTarget, undefined);
+    assert.equal(spectator.joined.room.players[ids[0]].botCorrectTarget, undefined);
+    await act(h, { type: 'HOST_START_GAME', roomCode }, m => m.room?.status === 'QUESTION');
+    for (let i = 0; i < size; i++) {
+      const reveal = (await act(h, { type: 'HOST_REVEAL_QUESTION', roomCode }, m => m.room?.status === 'REVEAL')).room;
+      assert.equal(Object.keys(reveal.answers).length, 3);
+      if (i < size - 1) {
+        await act(h, { type: 'HOST_SHOW_LEADERBOARD', roomCode }, m => m.room?.status === 'LEADERBOARD');
+        await act(h, { type: 'HOST_NEXT_QUESTION', roomCode }, m => m.room?.status === 'QUESTION');
+      }
+    }
+    const end = (await act(h, { type: 'HOST_SHOW_PODIUM', roomCode }, m => m.room?.status === 'PODIUM')).room;
+    const entries = ids.map(id => mode === 'classic' ? end.players[id] : Object.values(end.teams).find((t: any) => t.memberIds.includes(id))) as any[];
+    assert.deepEqual(entries.map(e => e.correctAnswersCount), [0, size, 2]);
+    assert.ok(entries.every(e => e.answersCount === size));
+    if (mode !== 'classic') {
+      const report = await (await fetch(origin + '/api/rooms/' + roomCode + '/calibration', { headers: { 'X-Host-Token': created.hostToken } })).json();
+      assert.ok(report.rounds.every((r: any) => r.entries.length === 1 && r.entries[0].members[0].id === spectator.joined.player.id));
+    }
+    await act(h, { type: 'HOST_RESTART_GAME', roomCode }, m => m.room?.status === 'LOBBY');
+    const cleared = (await act(h, { type: 'HOST_SET_BOT_TARGET', roomCode, target: null }, updated)).room;
+    assert.equal(cleared.settings.botCorrectTarget, undefined);
+    assert.ok(Object.values(cleared.players).every((p: any) => p.botCorrectTarget === undefined));
+  });
+}
+
+test('mixed rooms support 60 humans with mirrors and auto-reveal after 60 locks', async () => {
+  const { client: h, created } = await host(quiz(1, 15), true);
+  const roomCode = created.roomCode;
+  await act(h, { type: 'HOST_SET_MODE', roomCode, mode: 'mixed' }, m => m.room?.settings.mode === 'mixed');
+  const players = await Promise.all(Array.from({ length: 60 }, (_, i) => join(roomCode, 'Solo ' + i)));
+  assert.ok(players.every(p => p.joined.type === 'JOIN_SUCCESS'));
+  assert.equal((await join(roomCode, 'Extra')).joined.type, 'JOIN_ERROR');
+  const live = (await act(h, { type: 'HOST_START_GAME', roomCode }, m => m.room?.status === 'QUESTION')).room;
+  assert.equal(Object.keys(live.players).length, 60);
+  assert.equal(Object.keys(live.teams).length, 60);
+  const key = { roomCode, questionId: live.currentQuestion.id, questionStartedAt: live.questionStartedAt, optionIndex: 0 };
+  await Promise.all(players.map(async p => {
+    const change = await act(p.client, { type: 'TEAM_PICK', ...key }, m => m.turn?.mirrorOptionIndex === 0);
+    assert.equal(Object.keys(change.turn.picks).length, 1);
+    await act(p.client, { type: 'TEAM_LOCK', ...key }, m => m.turn?.locked);
+  }));
+  const reveal = (await h.wait(m => m.room?.status === 'REVEAL')).room;
+  assert.equal(reveal.answeredCount, 60);
+  assert.equal(Object.keys(reveal.answers).length, 60);
+  assert.ok(Object.values(reveal.teams).every((t: any) => t.streak === 1 && t.answersCount === 1));
+});
+
+test('a scheduled fill bot answer counts once at the server deadline', async () => {
+  const hostClient = await new Client().ready();
+  const created = await act(hostClient, { type: 'HOST_CREATE_ROOM', quiz: quiz(1, 1),
+    settings: { mode: 'mixed', botCorrectTarget: 1, autoAdvanceCountdown: false } }, m => m.type === 'ROOM_CREATED');
+  const roomCode = created.roomCode;
+  await act(hostClient, { type: 'HOST_ADD_BOTS', roomCode, count: 1 }, m => m.room && Object.keys(m.room.players).length === 1);
+  await act(hostClient, { type: 'HOST_START_GAME', roomCode }, m => m.room?.status === 'QUESTION');
+  const progress = await hostClient.wait(m => m.type === 'ANSWER_PROGRESS');
+  assert.equal(progress.answeredCount, 1);
+  const reveal = (await hostClient.wait(m => m.room?.status === 'REVEAL')).room;
+  const bot = Object.values(reveal.teams)[0] as any;
+  assert.equal(bot.isSimulated, true);
+  assert.equal(bot.answersCount, 1);
+  assert.equal(bot.correctAnswersCount, 1);
+  assert.equal(reveal.answers[bot.id].pointsEarned, bot.score);
+});
+
+for (const mode of ['mixed', 'duo'] as const) {
+  test(mode + ' host-controlled bot duos have private identities and exact shared targets', async () => {
+    const size = 4;
+    const { client: h, created } = await host(quiz(size)); const roomCode = created.roomCode;
+    const updated = (m: any) => m.type === 'ROOM_UPDATED';
+    await act(h, { type: 'HOST_SET_MODE', roomCode, mode }, updated);
+    await act(h, { type: 'HOST_SET_BOT_TARGET', roomCode, target: 1 }, updated);
+    const setup = (await act(h, { type: 'HOST_ADD_BOTS', roomCode, count: 5 }, updated)).room;
+    const ids = Object.keys(setup.players);
+    assert.ok(ids.every(id => id.startsWith('p_')));
+    const observer = await join(roomCode, 'Observer');
+    assert.equal(JSON.stringify(observer.joined.room).includes('isSimulated'), false);
+    assert.equal(JSON.stringify(observer.joined.room).includes('botCorrectTarget'), false);
+    await act(observer.client, { type: 'HOST_PAIR_BOTS', roomCode }, m => m.type === 'ERROR');
+    const paired = (await act(h, { type: 'HOST_PAIR_BOTS', roomCode, playerIds: [ids[0], ids[2]] }, updated)).room;
+    const first: any = Object.values(paired.teams).find((t: any) => t.memberIds.includes(ids[0]));
+    assert.deepEqual(first.memberIds, [ids[0], ids[2]]);
+    assert.equal(first.isSimulated, true);
+    const all = (await act(h, { type: 'HOST_PAIR_BOTS', roomCode }, updated)).room;
+    const second: any = Object.values(all.teams).find((t: any) => t.memberIds.length === 2 && t.id !== first.id);
+    await act(h, { type: 'HOST_SPLIT_BOT_TEAM', roomCode, teamId: second.id }, updated);
+    const regrouped = (await act(h, { type: 'HOST_PAIR_BOTS', roomCode }, updated)).room;
+    assert.equal(Object.values(regrouped.teams).filter((t: any) => t.isSimulated && t.memberIds.length === 2).length, 2);
+    await act(h, { type: 'HOST_SET_BOT_TARGET', roomCode, teamId: first.id, target: size }, updated);
+    if (mode === 'duo') { await join(roomCode, 'Partner'); await act(h, { type: 'HOST_PAIR_REMAINING', roomCode }, updated); }
+    const publicUpdate = await observer.client.wait(m => m.room?.teams?.[first.id]?.memberIds.length === 2);
+    assert.equal(JSON.stringify(publicUpdate.room).includes('isSimulated'), false);
+    assert.equal(JSON.stringify(publicUpdate.room).includes('botCorrectTarget'), false);
+    await act(h, { type: 'HOST_START_GAME', roomCode }, m => m.room?.status === 'QUESTION');
+    for (let i = 0; i < size; i++) {
+      const reveal = (await act(h, { type: 'HOST_REVEAL_QUESTION', roomCode }, m => m.room?.status === 'REVEAL')).room;
+      assert.equal(Object.keys(reveal.answers).length, 3);
+      assert.equal(reveal.answeredCount, 3);
+      if (i < size - 1) {
+        await act(h, { type: 'HOST_SHOW_LEADERBOARD', roomCode }, m => m.room?.status === 'LEADERBOARD');
+        await act(h, { type: 'HOST_NEXT_QUESTION', roomCode }, m => m.room?.status === 'QUESTION');
+      }
+    }
+    const end = (await act(h, { type: 'HOST_SHOW_PODIUM', roomCode }, m => m.room?.status === 'PODIUM')).room;
+    assert.equal(end.teams[first.id].correctAnswersCount, size);
+    assert.ok(Object.values(end.teams).filter((t: any) => t.isSimulated && t.id !== first.id).every((t: any) => t.correctAnswersCount === 1));
+    const restarted = (await act(h, { type: 'HOST_RESTART_GAME', roomCode }, m => m.room?.status === 'LOBBY')).room;
+    assert.equal(restarted.teams[first.id].botCorrectTarget, size);
+  });
+}

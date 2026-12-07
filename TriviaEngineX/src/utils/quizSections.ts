@@ -51,16 +51,19 @@ export function appendQuestionRows(quiz: Quiz, rows: Record<string, unknown>[], 
     const cover = String(cell(row, ['Section Cover URL', 'Section Cover', 'Cover Image URL'])).trim();
     if (cover) section.coverImageUrl = cover;
     const options = ['A','B','C','D'].map((letter, index) => String(cell(row, [`Option ${index + 1}`, `Option${index + 1}`, `Choice ${index + 1}`, letter, `Option ${letter}`], `Option ${index + 1}`)));
-    const answer = cell(row, ['Correct Option', 'Correct', 'Correct Answer', 'Answer'], 1);
-    let correct = 0;
-    if (typeof answer === 'number') correct = answer >= 1 && answer <= 4 ? answer - 1 : Math.min(3, Math.max(0, answer));
-    else { const label = String(answer).trim(); const letter = ['A','B','C','D'].indexOf(label.toUpperCase()); const number = Number(label); const option = options.findIndex(value => value.toLowerCase() === label.toLowerCase()); correct = letter >= 0 ? letter : number >= 1 && number <= 4 ? number - 1 : Math.max(0, option); }
+    const answer = cell(row, ['Correct Option', 'Correct', 'Correct Answer', 'Answer'], '');
+    const label = String(answer).trim();
+    const letter = ['A','B','C','D'].indexOf(label.toUpperCase());
+    const number = Number(label);
+    const option = options.findIndex(value => value.trim().toLowerCase() === label.toLowerCase());
+    const correct = !label ? -1 : letter >= 0 ? letter : /^[1-4]$/.test(label) ? number - 1 : option;
+    const importIssue = correct < 0 ? `${row.__sheet ?? 'Spreadsheet'}, row ${row.__row ?? rows.indexOf(row) + 2}: ${label || '(missing answer key)'}` : undefined;
     const points = Number(cell(row, ['Points', 'Score', 'Max Points'], section.isBonus ? section.defaultPoints ?? 7500 : section.defaultPoints ?? 1000));
     const time = Number(cell(row, ['Time Limit', 'Time (sec)', 'Timer', 'Seconds'], 15));
     const audioUrl = String(cell(row, ['Audio URL', 'Music URL'])).trim();
     const start = Math.max(0, Number(cell(row, ['Audio Start'], 0)) || 0);
     const end = Number(cell(row, ['Audio End'], 0));
-    added.push({ id: `q_${batchId}_${added.length}`, text, options, correctOptionIndex: Math.floor(correct),
+    added.push({ id: `q_${batchId}_${added.length}`, text, options, correctOptionIndex: correct, importIssue,
       sectionId: section.id, isBonus: Boolean(section.isBonus), points: section.isBonus ? bonusPoints(points) : Math.max(0, Math.min(100000, Number.isFinite(points) ? Math.round(points) : 1000)),
       timeLimit: Math.min(600, Math.max(1, Number.isFinite(time) ? time : 15)), category: String(cell(row, ['Category', 'Topic'], quiz.category)),
       explanation: String(cell(row, ['Explanation', 'Trivia', 'Fun Fact'])), imageUrl: String(cell(row, ['Image', 'Image URL', 'ImageUrl', 'Graphic'])) || undefined,
@@ -78,6 +81,7 @@ export function validateEditorQuiz(quiz: Quiz): string | null {
   if (quiz.questions.length > 2000) return 'A quiz can contain up to 2,000 questions.';
   if (quiz.sections?.some(section => !section.name.trim())) return 'Give every section a name.';
   for (const [index, question] of orderQuiz(quiz).questions.entries()) {
+    if (question.correctOptionIndex < 0 || question.correctOptionIndex >= question.options.length || !Number.isInteger(question.correctOptionIndex)) return `Resolve the answer key for question ${index + 1}: ${question.importIssue ?? 'invalid key'}.`;
     if (!question.text.trim() || question.options.some(option => !option.trim())) return `Complete the question and all answer options for question ${index + 1}.`;
     if (question.audio && (!Number.isFinite(question.audio.startSeconds) || question.audio.startSeconds < 0 || (question.audio.endSeconds !== undefined && (!Number.isFinite(question.audio.endSeconds) || question.audio.endSeconds <= question.audio.startSeconds)))) return `The audio end must be after its start for question ${index + 1}.`;
   }

@@ -1,7 +1,7 @@
 {
   "name": "xenos-quiz-engine",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.8.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -11,7 +11,8 @@
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --import tsx --test tests/*.test.ts",
-    "check:budgets": "node scripts/check-budgets.mjs"
+    "check:budgets": "node scripts/check-budgets.mjs",
+    "benchmark:60": "node scripts/benchmark-60.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

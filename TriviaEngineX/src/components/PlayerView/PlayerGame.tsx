@@ -1,5 +1,8 @@
 import React, { lazy, useState, useEffect } from 'react';
-import { GameRoom, Player } from '../../types/quiz';
+import type { ClientMessage, GameRoom, Player, TeamTurn } from '../../types/quiz';
+import { entryLabel, rankedEntries, teamForPlayer } from '../../utils/teams';
+import { TeamLobby } from './TeamLobby';
+import { TeamChoices } from './TeamChoices';
 import { sound } from '../../utils/sound';
 import { Check, X, Flame, Trophy, Clock, CheckCircle2 } from 'lucide-react';
 import { formatScore, formatTimeTaken } from '../../utils/scoring';
@@ -11,6 +14,8 @@ const PlayerPostGameSummary = lazy(() => import('./PlayerPostGameSummary').then(
 interface PlayerGameProps {
   room: GameRoom;
   player: Player;
+  teamTurn?: TeamTurn;
+  sendMessage: (message: ClientMessage) => boolean;
   onSubmitAnswer: (optionIndex: number) => boolean;
   onLeave: () => void;
 }
@@ -40,26 +45,41 @@ const OPTION_STYLES = [
 
 export const PlayerGame: React.FC<PlayerGameProps> = ({
   room,
-  player,
+  player: member,
+  teamTurn,
+  sendMessage,
   onSubmitAnswer,
   onLeave,
 }) => {
   const [selectedOption, setSelectedOption] = useState<number | null>(null);
   const [expired, setExpired] = useState(false);
+  const [ready, setReady] = useState(true);
   const [lockedTime, setLockedTime] = useState<number | null>(null);
   const [podiumTab, setPodiumTab] = useState<'summary' | 'podium'>('summary');
 
+  const team = teamForPlayer(room, member.id);
+  const player = team ? { ...team, answerHistory: member.answerHistory } : member;
+  const turn = team && teamTurn?.teamId === team.id && teamTurn.startedAt === room.questionStartedAt ? teamTurn : undefined;
   const currentQ = room.currentQuestion;
+  const teamAction = (type: 'TEAM_PICK' | 'TEAM_LOCK', optionIndex: number) => {
+    if (!currentQ || !turn || turn.locked || getServerNow() < room.questionStartedAt || getServerNow() >= room.questionStartedAt + room.timeLimit * 1000) return;
+    sendMessage({ type, roomCode: room.code, questionId: currentQ.id, questionStartedAt: room.questionStartedAt, optionIndex });
+  };
   const myAnswer = room.answers[player.id];
 
   // Reset local state when a new question starts
   useEffect(() => {
     setExpired(false);
+    const delay = Math.max(0, room.questionStartedAt - getServerNow());
+    setReady(delay === 0); const timer = setTimeout(() => setReady(true), delay);
     setSelectedOption(null);
     setLockedTime(null);
+    return () => clearTimeout(timer);
   }, [room.currentQuestionIndex, room.questionStartedAt]);
 
   const handleSelectOption = (idx: number) => {
+    if (!ready || getServerNow() < room.questionStartedAt) return;
+    if (team) { setSelectedOption(idx); teamAction('TEAM_PICK', idx); return; }
     if (selectedOption !== null || myAnswer || getServerNow() - room.questionStartedAt >= room.timeLimit * 1000) return;
     if (!onSubmitAnswer(idx)) return;
 
@@ -81,7 +101,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
     return (
       <div className="player-game max-w-md mx-auto px-4 py-12 flex flex-col items-center text-center gap-6">
         <div className="w-20 h-20 rounded-3xl bg-indigo-600/20 border-2 border-indigo-500/50 flex items-center justify-center text-5xl shadow-xl shadow-indigo-500/10">
-          {player.avatar}
+          {member.avatar}
         </div>
 
         <div>
@@ -89,7 +109,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
             ✓ You&apos;re Connected!
           </span>
           <h1 className="text-3xl font-black font-display text-white mt-1">
-            {player.nickname}
+            {member.nickname}
           </h1>
           <p className="text-xs text-slate-400 mt-2">
             Look at the host screen! Game will start soon.
@@ -100,6 +120,9 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
           <span>Room PIN</span>
           <span className="font-mono font-bold text-white text-sm">{room.code}</span>
         </div>
+
+        {team && <TeamLobby room={room} team={team} memberId={member.id} onPair={(action, partnerId) =>
+          sendMessage({ type: 'PLAYER_PAIR', roomCode: room.code, action, partnerId })} />}
 
         <button
           onClick={onLeave}
@@ -113,7 +136,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
 
   // 2. ACTIVE QUESTION STATE
   if (room.status === 'QUESTION') {
-    const hasAnswered = selectedOption !== null || myAnswer !== undefined;
+    const hasAnswered = team ? Boolean(turn?.locked) : selectedOption !== null || myAnswer !== undefined;
 
     return (
       <div className="player-game max-w-md mx-auto px-4 py-4 flex flex-col gap-4">
@@ -154,15 +177,18 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
           </div>
         )}
 
+        {!ready && <p role="status" className="text-center font-bold text-amber-300">Get ready…</p>}
+        {team && <p className="text-center text-xs">Captain: {room.players[turn?.captainId ?? '']?.nickname ?? 'Waiting…'}</p>}
         {/* Answer Status / Feedback */}
-        {hasAnswered ? (
+        {team ? <p className="text-center text-xs font-medium text-indigo-200">{turn?.locked ? 'Final team selection' :
+          'Tap an option to share your pick. You can change it until the captain locks.'}</p> : hasAnswered ? (
           <div className="bg-slate-900/90 border border-emerald-500/40 rounded-2xl p-6 text-center flex flex-col items-center justify-center gap-2 animate-fade-in">
             <CheckCircle2 className="w-10 h-10 text-emerald-400 animate-pulse" />
-            <h3 className="text-lg font-extrabold text-white">Answer Locked In!</h3>
+            <h3 role="status" className="text-lg font-extrabold text-white">{myAnswer ? 'Answer locked' : expired ? 'No answer received' : 'Sending…'}</h3>
             <p className="text-xs text-slate-400">
               Locked in at{' '}
               <strong className="text-amber-400 font-mono">
-                {formatTimeTaken(lockedTime || myAnswer?.timeTakenMs || 1000)}
+                {myAnswer ? formatTimeTaken(myAnswer.timeTakenMs) : 'Awaiting server'}
               </strong>
             </p>
             <p className="text-[11px] text-slate-500 mt-2">
@@ -175,17 +201,20 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
           </div>
         )}
 
+        {team && <TeamChoices room={room} team={team} memberId={member.id} turn={turn} localPick={selectedOption ?? undefined} expired={expired || !ready}
+          onLock={idx => teamAction('TEAM_LOCK', idx)} />}
         {/* 4 Big Mobile Touch Buttons */}
         <div className="player-answers grid grid-cols-1 gap-3">
           {currentQ?.options.map((option, idx) => {
             const style = OPTION_STYLES[idx % OPTION_STYLES.length];
-            const isChosen = selectedOption === idx || myAnswer?.optionIndex === idx;
+            const isChosen = team ? (turn?.locked?.optionIndex ?? selectedOption ?? turn?.picks[member.id]) === idx : selectedOption === idx || myAnswer?.optionIndex === idx;
 
             return (
               <button
                 key={idx}
                 type="button"
-                disabled={hasAnswered || expired}
+                aria-pressed={isChosen}
+                disabled={!ready || hasAnswered || expired || Boolean(team && !turn)}
                 onClick={() => handleSelectOption(idx)}
                 className={`w-full p-4 rounded-2xl border text-white font-bold text-left flex items-center gap-3.5 shadow-lg transition-all active:scale-95 disabled:active:scale-100 ${
                   isChosen
@@ -199,12 +228,13 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
                   {style.shape}
                 </span>
                 <span className="text-base font-bold tracking-tight leading-snug flex-1">
-                  {option}
+                  {option}{team && team.memberIds.some(id => id !== member.id && turn?.picks[id] === idx) && <small className="block">Teammate picked this</small>}
                 </span>
               </button>
             );
           })}
         </div>
+
       </div>
     );
   }
@@ -233,9 +263,11 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
           </div>
 
           <h2 className="text-2xl font-black font-display">
-            {isCorrect ? 'CORRECT!' : 'INCORRECT!'}
+            {room.voidReason ? 'QUESTION VOIDED' : isCorrect ? 'CORRECT!' : !myAnswer ? 'NO ANSWER RECEIVED' : 'INCORRECT!'}
           </h2>
 
+          {room.voidReason ? <p>{room.voidReason}</p> : <div className="text-sm space-y-1"><p>Your answer: {myAnswer ? currentQ?.options[myAnswer.optionIndex] : 'Missed'}</p><p>Correct answer: {currentQ?.options[currentQ.correctOptionIndex]}</p>{currentQ?.explanation && <p>{currentQ.explanation}</p>}</div>}
+          {myAnswer?.breakdown && <p className="text-xs">{myAnswer.breakdown.basePoints} correctness + {myAnswer.breakdown.speedBonus} speed + {myAnswer.breakdown.streakBonus} streak{myAnswer.breakdown.capReduction > 0 ? ` − ${myAnswer.breakdown.capReduction} cap` : ''} = {myAnswer.pointsEarned} points</p>}
           {isCorrect ? (
             <div className="flex flex-col gap-1">
               <span className="text-3xl font-extrabold text-amber-400 tabular-nums">
@@ -254,14 +286,14 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
           {player.streak >= 2 && (
             <div className="mt-2 flex items-center gap-1.5 px-3 py-1 bg-amber-500/20 text-amber-300 rounded-full border border-amber-500/30 text-xs font-bold">
               <Flame className="w-4 h-4 fill-current" />
-              <span>{player.streak}x Answer Streak Bonus!</span>
+              <span>{player.streak} correct in a row</span>
             </div>
           )}
         </div>
 
         {/* Current Score Card */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center justify-between text-xs text-slate-300">
-          <span>Your Total Score</span>
+          <span>{team ? 'Team score' : 'Your Total Score'}</span>
           <span className="text-lg font-black text-white tabular-nums">
             {formatScore(player.score)} pts
           </span>
@@ -272,7 +304,8 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
 
   // 4. LEADERBOARD STATE
   if (room.status === 'LEADERBOARD') {
-    const sorted = Object.values(room.players).sort((a, b) => b.score - a.score);
+    const inactive = rankedEntries(room).filter(p=>!p.answersCount);
+    const sorted = rankedEntries(room).filter(p=>p.answersCount>0);
     const topFive = sorted.slice(0, 5);
     const isPlayerInTopFive = topFive.some((p) => p.id === player.id);
 
@@ -286,7 +319,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
             Leaderboard · Round {room.currentQuestionIndex + 1} of {(room.questionCount ?? room.quiz.questions.length)}
           </span>
           <h2 className="text-2xl font-black font-display text-white">
-            {player.rank ? `You're in #${player.rank} Place!` : 'Leaderboard Updated'}
+            {player.rank ? `You're in #${player.rank} Place!` : 'No timed answers'}
           </h2>
           <div className="flex items-center gap-4 text-xs text-slate-400 mt-1">
             <span>
@@ -323,6 +356,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
                   <span className="truncate max-w-[130px] font-semibold text-white">
                     {p.nickname} {isMe && '(You)'}
                   </span>
+                  {room.teams && <span className="text-[10px] text-slate-400">{entryLabel(room, p)}</span>}
                 </div>
                 <span className="font-mono font-bold text-amber-400 tabular-nums">
                   {formatScore(p.score)}
@@ -331,7 +365,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
             );
           })}
 
-          {!isPlayerInTopFive && (
+          {!isPlayerInTopFive && player.answersCount > 0 && (
             <>
               <div className="text-center text-slate-600 text-xs py-0.5">···</div>
               <div className="flex items-center justify-between p-2.5 rounded-xl text-xs bg-indigo-600/20 border border-indigo-500/50 text-white font-bold">
@@ -350,6 +384,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
           )}
         </div>
 
+        <p className="text-center text-xs text-slate-400">Tie-break: higher score, then lower total answer time. {inactive.length>0 && `Inactive · no timed answers: ${inactive.map(p=>p.nickname).join(', ')}`}</p>
         <p className="text-center text-xs text-slate-400">
           Get ready for the next round!
         </p>
@@ -374,7 +409,7 @@ export const PlayerGame: React.FC<PlayerGameProps> = ({
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            My Summary
+            {team ? 'Team summary' : 'My Summary'}
           </button>
           <button
             onClick={() => setPodiumTab('podium')}

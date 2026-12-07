@@ -1,5 +1,6 @@
 import React from 'react';
 import { GameRoom } from '../../types/quiz';
+import { entryLabel, rankedEntries } from '../../utils/teams';
 import { sound } from '../../utils/sound';
 import { Trophy, ArrowRight, Flame, Award } from 'lucide-react';
 import { formatScore } from '../../utils/scoring';
@@ -18,7 +19,8 @@ export const HostLeaderboard: React.FC<HostLeaderboardProps> = ({
   const isFinalQuestion = room.currentQuestionIndex >= (room.questionCount ?? room.quiz.questions.length) - 1;
 
   // Sort players descending by score
-  const sortedPlayers = Object.values(room.players).sort((a, b) => b.score - a.score);
+  const inactive = rankedEntries(room).filter(p => !p.answersCount);
+  const sortedPlayers = rankedEntries(room).filter(p => p.answersCount > 0);
   const topPlayers = sortedPlayers.slice(0, 8);
 
   const handleAdvance = () => {
@@ -40,7 +42,7 @@ export const HostLeaderboard: React.FC<HostLeaderboardProps> = ({
           </div>
           <div>
             <h2 className="text-2xl font-black font-display text-white tracking-tight">
-              Leaderboard Standings
+              {room.teams ? 'Team standings' : 'Leaderboard Standings'}
             </h2>
             <p className="text-xs text-slate-400">
               Round {room.currentQuestionIndex + 1} of {(room.questionCount ?? room.quiz.questions.length)} complete
@@ -57,6 +59,8 @@ export const HostLeaderboard: React.FC<HostLeaderboardProps> = ({
         </button>
       </div>
 
+      <p className="text-xs text-slate-400">Tie-break: higher score, then lower total answer time. No timed answers are unranked.</p>
+      {inactive.length > 0 && <section className="p-3 border rounded"><h3>Inactive entrants · No timed answers</h3>{inactive.map(p => <p key={p.id}>{p.nickname}</p>)}</section>}
       {/* Leaderboard Cards */}
       <div className="flex flex-col gap-2.5">
         {topPlayers.map((player, idx) => {
@@ -100,6 +104,7 @@ export const HostLeaderboard: React.FC<HostLeaderboardProps> = ({
                       </span>
                     )}
                   </div>
+                  {room.teams && <span className="text-xs text-slate-400">{entryLabel(room, player)}</span>}
                   {player.lastAnswer && (
                     <span className="text-[11px] text-slate-400">
                       Last answer:{' '}

@@ -44,7 +44,7 @@ const OPTION_STYLES = [
 export const HostQuestion: React.FC<HostQuestionProps> = ({ room, onRevealQuestion, hostToken, localAudio }) => {
   const currentQ = room.currentQuestion;
   const timeLimit = currentQ?.timeLimit || 15;
-  const totalPlayers = Object.keys(room.players).length;
+  const totalPlayers = Object.keys(room.teams ?? room.players).length;
   const answeredCount = room.answeredCount ?? Object.keys(room.answers).length;
   const answeredPercentage = totalPlayers > 0 ? (answeredCount / totalPlayers) * 100 : 0;
 
@@ -72,12 +72,12 @@ export const HostQuestion: React.FC<HostQuestionProps> = ({ room, onRevealQuesti
           <div className="flex items-center gap-2 text-xs text-slate-300">
             <Users className="w-4 h-4 text-indigo-400" />
             <span className="font-bold tabular-nums">
-              {answeredCount} / {totalPlayers} Answered
+              {answeredCount} / {totalPlayers} {room.teams ? 'entries locked' : 'Answered'}
             </span>
           </div>
 
-          {/* Quick QR Code for Late Joiners */}
-          <button
+          {/* Classic rooms allow new joins during play. */}
+          {!room.teams && <button
             onClick={() => {
               sound.playSelect();
               setShowQR(!showQR);
@@ -87,7 +87,7 @@ export const HostQuestion: React.FC<HostQuestionProps> = ({ room, onRevealQuesti
           >
             <QrCode className="w-3.5 h-3.5 text-indigo-400" />
             <span className="hidden sm:inline">QR PIN</span>
-          </button>
+          </button>}
 
           {/* Skip Button for Host */}
           <button

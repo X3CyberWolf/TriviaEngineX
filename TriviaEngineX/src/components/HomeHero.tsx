@@ -171,7 +171,7 @@ export const HomeHero: React.FC<HomeHeroProps> = ({
                     {quiz.category}
                   </span>
                   <span className="text-xs text-slate-400">
-                    {quiz.questions.length} Questions · ~{quiz.questions[0]?.timeLimit || 12}s each
+                    {quiz.questionCount ?? quiz.questions.length} Questions · ~{quiz.typicalTimeLimit ?? quiz.questions[0]?.timeLimit ?? 12}s each
                   </span>
                 </div>
                 <h3 className="text-lg font-bold text-white group-hover:text-indigo-300 transition-colors">
