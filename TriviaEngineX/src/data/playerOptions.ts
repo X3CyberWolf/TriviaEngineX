@@ -5,16 +5,12 @@ export const FUN_AVATARS = [
 ];
 
 export const BOT_NAMES = [
-  'SpeedySam', 'QuantumQuizzer', 'TriviaNinja', 'NeonVolt', 'TurboTina',
-  'PixelPilot', 'FlashGordon', 'BlazeRider', 'CyberNova', 'RapidRay',
-  'EchoPulse', 'AeroAce', 'SonicSpecter', 'VortexVince', 'HyperHawk',
-  'AstroAlex', 'CosmicCleo', 'BlitzBot', 'ZenithZoe', 'OmegaOwl',
-  'FalconFury', 'MatrixMax', 'SparkySteve', 'ChronoChris', 'NebulaNick',
-  'ApexArcher', 'SolarSprint', 'DynamoDan', 'XenoVal', 'PhantomPip',
-  'PrismPete', 'TitanToby', 'RacerRyan', 'BoltBella', 'ShadowSam',
-  'StarlightSue', 'VectorVic', 'MirageMaya', 'ThunderTom', 'GlitchGabe',
-  'CipherClara', 'ByteBen', 'RocketRita', 'FrostFox', 'KineticKai',
-  'PulsePaul', 'ApexAnna', 'SpecterSyd', 'WhizKidWill', 'NovaNathan',
-  'Stratosphere', 'HorizonHank', 'TurboTrixie', 'ZenonZack', 'QuarkQuinn',
-  'LaserLuke', 'MeteorMolly', 'VerveVera', 'WarpWalker', 'DriftDave'
+  'Alex', 'Sam', 'Jordan', 'Taylor', 'Casey', 'Morgan', 'Riley', 'Jamie',
+  'Cameron', 'Avery', 'Dylan', 'Jesse', 'Charlie', 'Sky', 'Robin', 'Parker',
+  'Kai', 'Mia', 'Leo', 'Zoe', 'Noah', 'Emma', 'Liam', 'Olivia', 'Ethan', 'Ava',
+  'Lucas', 'Chloe', 'Mason', 'Nina', 'Hannah', 'Max', 'Sophie', 'Ryan',
+  'Daniel', 'Grace', 'Ben', 'Jade', 'Amara', 'Aiden', 'Sasha', 'Luca',
+  'Tumi', 'Thabo', 'Lebo', 'Neo', 'Sihle', 'Lwazi', 'Zane', 'Maya',
+  'Jules', 'Rae', 'Finn', 'Remy', 'Ali', 'Ash', 'Blake', 'Drew', 'Quinn',
+  'Reese', 'Rory', 'Shay', 'Stevie', 'Harper', 'Jay', 'Kris', 'Nico', 'Remi'
 ];

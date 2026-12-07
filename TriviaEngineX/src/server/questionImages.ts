@@ -93,6 +93,7 @@ export async function installQuestionImages(app: Express) {
       const sections = [];
       for (const section of quiz.sections ?? []) sections.push({ ...section, coverImageUrl: await prepare(section.coverImageUrl) });
       for (const id of ids) images.get(id)!.rooms.add(code);
+      for (const old of roomImages.get(code) ?? []) if (!ids.has(old)) { const image=images.get(old); if(image){image.rooms.delete(code);image.touched=Date.now();} }
       roomImages.set(code, ids);
       return { ...quiz, questions, sections: quiz.sections ? sections : undefined };
     },

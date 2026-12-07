@@ -4,7 +4,7 @@ export function readSpreadsheet(bytes: ArrayBuffer): Record<string, unknown>[] {
   const workbook = XLSX.read(new Uint8Array(bytes), { type: 'array', sheetRows: 2002 });
   const rows: Record<string, unknown>[] = [];
   for (const name of workbook.SheetNames) {
-    rows.push(...XLSX.utils.sheet_to_json<Record<string, unknown>>(workbook.Sheets[name]));
+    rows.push(...XLSX.utils.sheet_to_json<Record<string, unknown>>(workbook.Sheets[name]).map((row, i) => ({ ...row, __sheet: name, __row: typeof row.__rowNum__ === 'number' ? row.__rowNum__ + 1 : i + 2 })));
     if (rows.length > 2000) throw new Error('Import up to 2,000 questions at a time. Split this spreadsheet into smaller files.');
   }
   if (!rows.length) throw new Error('This spreadsheet has no question rows.');

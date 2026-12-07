@@ -28,7 +28,7 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
   onLeave,
 }) => {
   const totalQuestions = (room.questionCount ?? room.quiz.questions.length);
-  const answeredCount = player.answersCount || 1;
+  const answeredCount = player.answersCount;
   const correctCount = player.correctAnswersCount || 0;
 
   // Player metrics
@@ -39,7 +39,7 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
 
   // Room average metrics (server computed or fallback from players)
   const roomAverages = room.roomAverages || (() => {
-    const all = Object.values(room.players);
+    const all = Object.values(room.teams ?? room.players);
     const n = all.length || 1;
     const avgScore = Math.round(all.reduce((s, p) => s + p.score, 0) / n);
     const totalAns = all.reduce((s, p) => s + p.answersCount, 0) || 1;
@@ -60,7 +60,7 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
 
   // Speed comparison
   const speedDiffMs = roomAvgTimeMs - playerAvgTimeMs;
-  const isFaster = speedDiffMs > 0;
+  const isFaster = answeredCount > 0 && speedDiffMs > 0;
   const speedPercent =
     roomAvgTimeMs > 0 ? Math.round(Math.abs(speedDiffMs / roomAvgTimeMs) * 100) : 0;
 
@@ -105,7 +105,7 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
             {player.nickname}
           </h2>
           <p className="text-xs text-slate-400">
-            {player.rank ? `Rank #${player.rank} of ${Object.keys(room.players).length} competitors` : 'Game Finished'}
+            {player.rank ? `Rank #${player.rank} of ${Object.keys(room.teams ?? room.players).length} competitors` : 'Game Finished'}
           </p>
         </div>
 
@@ -191,7 +191,7 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
               <div>
                 <p className="text-xs font-bold text-white">Average Response Time</p>
                 <p className="text-[11px] text-slate-400">
-                  {isFaster ? (
+                  {!answeredCount ? 'No timed answers' : isFaster ? (
                     <span className="text-amber-400 font-semibold">
                       ⚡ {speedPercent}% faster than room average!
                     </span>
@@ -205,10 +205,10 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
             </div>
             <div className="text-right">
               <span className="text-lg font-black text-amber-400 font-mono tabular-nums">
-                {formatTimeTaken(playerAvgTimeMs)}
+                {answeredCount ? formatTimeTaken(playerAvgTimeMs) : '—'}
               </span>
               <span className="text-[11px] text-slate-500 block font-mono">
-                Room avg: {formatTimeTaken(roomAvgTimeMs)}
+                {answeredCount > 0 && `Room avg: ${formatTimeTaken(roomAvgTimeMs)}`}
               </span>
             </div>
           </div>
@@ -247,6 +247,7 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
       </div>
 
       {/* Question-by-Question Audit Review */}
+      {history.some(r=>r.duoAgreed!==undefined) && <section className="p-4 bg-slate-900 border rounded-xl"><h3 className="font-bold">Private duo recap</h3><p>Agreed at final lock: {history.filter(r=>r.duoAgreed).length} of {history.filter(r=>r.duoAgreed!==undefined).length} locked rounds</p></section>}
       {history.length > 0 && (
         <div className="flex flex-col gap-2.5">
           <span className="text-xs font-bold text-white uppercase tracking-wider px-1">
@@ -271,10 +272,11 @@ export const PlayerPostGameSummary: React.FC<PlayerPostGameSummaryProps> = ({
                   )}
                   <div className="min-w-0">
                     <p className="font-bold truncate text-white">
-                      Q{idx + 1}: {rec.questionText || `Question ${idx + 1}`}
+                      Q{rec.questionNumber ?? idx + 1}: {rec.questionText || `Question ${idx + 1}`}
                     </p>
                     <p className="text-[11px] text-slate-400 font-mono">
-                      Reaction: {formatTimeTaken(rec.timeTakenMs)}
+                      {rec.outcome === 'missed' ? 'Missed · no timed answer' : rec.outcome === 'void' ? 'Voided' : `Reaction: ${formatTimeTaken(rec.timeTakenMs)}`}
+                      {rec.duoRecap && <span className="block whitespace-normal">{rec.duoRecap}</span>}
                     </p>
                   </div>
                 </div>

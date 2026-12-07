@@ -15,10 +15,12 @@ export const PlayerJoin: React.FC<PlayerJoinProps> = ({ initialPin = '', onJoin,
   const [nickname, setNickname] = useState('');
   const [selectedAvatar, setSelectedAvatar] = useState(FUN_AVATARS[0]);
   const [submitting, setSubmitting] = useState(false);
+  const nicknameRef = React.useRef<HTMLInputElement>(null);
 
   React.useEffect(() => {
     if (initialPin) {
       setPin(initialPin.toUpperCase());
+      nicknameRef.current?.focus();
     }
   }, [initialPin]);
 
@@ -59,19 +61,19 @@ export const PlayerJoin: React.FC<PlayerJoinProps> = ({ initialPin = '', onJoin,
         <form onSubmit={handleSubmit} onFocus={onPrepare} className="flex flex-col gap-4">
           <div>
             <label className="block text-xs font-bold uppercase tracking-wider text-slate-300 mb-1.5">
-              Room PIN Code
+              Room code
             </label>
             <input
               type="text"
               required
               maxLength={6}
-              aria-label="Room PIN Code"
+              aria-label="Room code"
               autoCapitalize="characters"
               autoComplete="off"
               spellCheck={false}
               value={pin}
               onChange={(e) => setPin(e.target.value.toUpperCase())}
-              placeholder="e.g. 792415"
+              placeholder="e.g. 7KM4QX"
               className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-lg font-black tracking-widest text-white placeholder-slate-600 uppercase text-center focus:outline-none focus:border-indigo-500 transition-colors"
             />
           </div>
@@ -84,7 +86,7 @@ export const PlayerJoin: React.FC<PlayerJoinProps> = ({ initialPin = '', onJoin,
               type="text"
               required
               maxLength={16}
-              aria-label="Your Nickname"
+              aria-label="Your Nickname" ref={nicknameRef}
               autoComplete="nickname"
               value={nickname}
               onChange={(e) => setNickname(e.target.value)}

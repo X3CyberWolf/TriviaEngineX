@@ -1,13 +1,26 @@
 import React, { useState } from 'react';
 import { Users, Play, Copy, Check, UserPlus, UserMinus, X, Zap } from 'lucide-react';
-import { GameRoom } from '../../types/quiz';
+import type { ClientMessage, GameMode, GameRoom, Player } from '../../types/quiz';
 import { sound } from '../../utils/sound';
 import { JoinQRCode } from '../JoinQRCode';
+import { BotAccuracy } from './BotAccuracy';
+import { BotTeams } from './BotTeams';
+import { modeNames, startIssue, teamForPlayer } from '../../utils/teams';
 import { LobbyMusic } from '../LobbyMusic';
+
+function rosterStatus(room: GameRoom, player: Player) {
+  if (!player.connected) return 'Waiting for reconnection';
+  const team = teamForPlayer(room, player.id);
+  if (!team) return 'Live player';
+  if (team.memberIds.length === 2) return team.nickname;
+  if (team.lookingForPartner) return 'Looking for a partner';
+  return room.settings.mode === 'mixed' ? 'Solo + mirror' : 'Awaiting partner';
+}
 
 interface HostLobbyProps {
   room: GameRoom;
   hostToken?: string;
+  sendMessage: (message: ClientMessage) => boolean;
   onSetMusicPlaying?: (playing: boolean) => void;
   onStartGame: () => void;
   onAddBots: (count: number) => void;
@@ -18,6 +31,7 @@ interface HostLobbyProps {
 export const HostLobby: React.FC<HostLobbyProps> = ({
   room,
   hostToken,
+  sendMessage,
   onSetMusicPlaying,
   onStartGame,
   onAddBots,
@@ -27,7 +41,13 @@ export const HostLobby: React.FC<HostLobbyProps> = ({
   const [copied, setCopied] = useState(false);
   const playersList = Object.values(room.players);
   const totalCount = playersList.length;
-  const botCount = playersList.filter((p) => p.isSimulated).length;
+  const bots = playersList.filter(p => p.isSimulated);
+  const botCount = bots.length;
+  const mode = room.settings.mode ?? 'classic';
+  const issue = startIssue(room);
+  const teams = Object.values(room.teams ?? {});
+  const unpaired = teams.filter(team => !team.isSimulated && team.memberIds.length === 1 && room.players[team.memberIds[0]]?.connected);
+  const canStart = totalCount > 0 && !issue;
   const humanCount = totalCount - botCount;
 
   const handleCopyCode = () => {
@@ -102,9 +122,9 @@ export const HostLobby: React.FC<HostLobbyProps> = ({
               sound.playSelect();
               onStartGame();
             }}
-            disabled={totalCount === 0}
+            disabled={!canStart}
             className={`w-full md:w-auto px-8 py-3.5 rounded-xl font-bold text-base flex items-center justify-center gap-2.5 shadow-lg transition-all active:scale-95 whitespace-nowrap ${
-              totalCount > 0
+              canStart
                 ? 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-white shadow-emerald-500/25 cursor-pointer'
                 : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
             }`}
@@ -114,6 +134,25 @@ export const HostLobby: React.FC<HostLobbyProps> = ({
           </button>
         </div>
       </div>
+
+      <section aria-label="Game mode" className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+        <h2 className="mb-3 text-lg font-bold text-white">Game mode</h2>
+        <div className="flex flex-wrap gap-2">
+          {(Object.keys(modeNames) as GameMode[]).map(value => <button type="button" key={value} aria-pressed={mode === value}
+            onClick={() => sendMessage({ type: 'HOST_SET_MODE', roomCode: room.code, mode: value })}
+            className={`rounded-lg border px-4 py-2 text-sm font-semibold ${mode === value ? 'border-indigo-400 bg-indigo-600 text-white' : 'border-slate-700 bg-slate-950 text-slate-300'}`}>
+            {modeNames[value]}
+          </button>)}
+        </div>
+        <p className="mt-3 text-sm text-slate-300">
+          {mode === 'classic' ? 'Every player submits and scores individually.' : mode === 'duo' ?
+            'Two teammates share one answer. The captain rotates each question.' :
+            'Human duos and solos with mirror partners share one leaderboard.'}
+        </p>
+        {mode === 'duo' && unpaired.length >= 2 && <button type="button" className="mt-3 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-bold text-white"
+          onClick={() => sendMessage({ type: 'HOST_PAIR_REMAINING', roomCode: room.code })}>Pair remaining players</button>}
+        {issue && <p role="status" className="mt-2 text-xs text-amber-300">{issue}</p>}
+      </section>
 
       {hostToken && <LobbyMusic room={room} hostToken={hostToken} onSetPlaying={onSetMusicPlaying} />}
 
@@ -194,10 +233,14 @@ export const HostLobby: React.FC<HostLobbyProps> = ({
         </div>
       </div>
 
+      {room.teams && bots.length > 0 && <BotTeams room={room} sendMessage={sendMessage} />}
+      <BotAccuracy room={room} bots={bots} onSave={(target, playerId, teamId) =>
+        sendMessage({ type: 'HOST_SET_BOT_TARGET', roomCode: room.code, target, playerId, teamId })} />
+
       {/* Players Grid (Handles up to 60 people cleanly) */}
       <div className="flex flex-col gap-3">
         <div className="flex items-center justify-between text-xs text-slate-400 px-1">
-          <span>Lobby Roster ({totalCount} participants)</span>
+          <span>Lobby Roster ({totalCount} participants{room.teams && ' · ' + teams.length + ' entries'})</span>
           <span>Hover a player to kick</span>
         </div>
 
@@ -224,15 +267,15 @@ export const HostLobby: React.FC<HostLobbyProps> = ({
                 <div className="min-w-0 flex-1">
                   <p className="text-xs font-bold text-slate-200 truncate">{p.nickname}</p>
                   <p className="text-[10px] text-slate-500 truncate">
-                    {p.isSimulated ? 'Simulated Bot' : 'Live Player'}
+                    {rosterStatus(room, p)}
                   </p>
                 </div>
                 <button
-                  onClick={() => onKickPlayer(p.id)}
+                  onClick={() => onKickPlayer(p.id)} aria-label={!p.connected ? `Release seat for ${p.nickname}` : `Remove ${p.nickname}`}
                   title={`Kick ${p.nickname}`}
-                  className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-rose-400 rounded transition-all"
+                  className={`${p.connected ? 'opacity-0 group-hover:opacity-100' : 'opacity-100'} p-1 text-slate-400 hover:text-rose-400 rounded transition-all`}
                 >
-                  <X className="w-3.5 h-3.5" />
+                  {!p.connected ? 'Release seat' : <X className="w-3.5 h-3.5" />}
                 </button>
               </div>
             ))}

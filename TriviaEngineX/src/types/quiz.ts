@@ -21,6 +21,7 @@ export interface Question {
   text: string;
   options: string[];
   correctOptionIndex: number;
+  importIssue?: string;
   timeLimit: number; // in seconds (e.g. 10, 15, 20)
   points: number; // base points (e.g. 1000)
   category?: string;
@@ -39,12 +40,19 @@ export interface Quiz {
   questions: Question[];
   sections?: QuizSection[];
   isCustom?: boolean;
+  questionCount?: number; // metadata-only local library record
+  typicalTimeLimit?: number;
   createdAt: number;
 }
 
 export interface AnswerRecord {
   questionId: string;
   questionText?: string;
+  questionNumber?: number;
+  outcome?: 'answered' | 'missed' | 'void';
+  breakdown?: { basePoints: number; speedBonus: number; streakBonus: number; capReduction: number };
+  duoRecap?: string;
+  duoAgreed?: boolean;
   optionIndex: number;
   timeTakenMs: number;
   isCorrect: boolean;
@@ -57,7 +65,7 @@ export interface RoomAverages {
   avgResponseTimeMs: number;
 }
 
-export interface Player {
+export interface Competitor {
   id: string;
   nickname: string;
   avatar: string; // Emoji avatar e.g. ⚡, 🚀, 🦊, 🐯
@@ -74,6 +82,31 @@ export interface Player {
   answerHistory?: AnswerRecord[];
 }
 
+export interface Player extends Competitor {
+  botCorrectTarget?: number; // Host-only override for a fill bot.
+}
+
+export type GameMode = 'classic' | 'duo' | 'mixed';
+
+export interface Team extends Competitor {
+  botCorrectTarget?: number; // Host-only target for a simulated duo.
+  memberIds: string[];
+  lookingForPartner?: boolean;
+  invitedPlayerId?: string;
+}
+
+// Only members of this team receive its current selections and lock receipt.
+export interface TeamTurn {
+  teamId: string;
+  startedAt: number;
+  captainId: string;
+  picks: Record<string, number>;
+  mirrorOptionIndex?: number;
+  locked?: { optionIndex: number; timeTakenMs: number };
+}
+
+export type PairAction = 'match' | 'invite' | 'accept' | 'decline' | 'cancel' | 'leave';
+
 export type RoomStatus =
   | 'LOBBY'
   | 'STARTING'
@@ -84,9 +117,12 @@ export type RoomStatus =
   | 'PODIUM';
 
 export interface RoomSettings {
+  mode?: GameMode;
+  botCorrectTarget?: number; // A blank target keeps the original random accuracy.
   speedScoring: boolean;
   streakBonus: boolean;
   autoAdvanceCountdown: boolean;
+  rapidFire?: boolean;
 }
 
 export interface AnswerDistribution {
@@ -101,11 +137,16 @@ export interface GameRoom {
   questionStartedAt: number;
   timeLimit: number; // seconds
   players: Record<string, Player>;
+  teams?: Record<string, Team>;
+  availablePartnerIds?: string[]; // Eligible human singles in the lobby.
   answers: Record<string, AnswerRecord>;
   maxPlayers: number;
   settings: RoomSettings;
   createdAt: number;
   roomAverages?: RoomAverages;
+  voidReason?: string;
+  rapidPaused?: boolean;
+  series?: { matches: { title: string; standings: { id: string; nickname: string; score: number; placementPoints: number }[] }[] };
   // Clients receive quiz metadata and the current question, never the whole bank.
   questionCount?: number;
   currentQuestion?: Question;
@@ -121,6 +162,19 @@ export interface GameRoom {
 export type ClientMessage =
   | { type: 'TIME_SYNC'; clientSentAt: number }
   | { type: 'HOST_CREATE_ROOM'; quiz: Quiz; settings?: Partial<RoomSettings> }
+  | { type: 'ENABLE_COMPACT' }
+  | { type: 'AUDIENCE_JOIN'; roomCode: string }
+  | { type: 'HOST_VOID'; roomCode: string; reason: string }
+  | { type: 'HOST_RAPID'; roomCode: string; enabled: boolean }
+  | { type: 'HOST_PAUSE_RAPID'; roomCode: string; paused: boolean }
+  | { type: 'HOST_NEXT_QUIZ'; roomCode: string; quiz: Quiz }
+  | { type: 'HOST_SET_MODE'; roomCode: string; mode: GameMode }
+  | { type: 'HOST_SET_BOT_TARGET'; roomCode: string; playerId?: string; teamId?: string; target: number | null }
+  | { type: 'HOST_PAIR_BOTS'; roomCode: string; playerIds?: [string, string] }
+  | { type: 'HOST_SPLIT_BOT_TEAM'; roomCode: string; teamId: string }
+  | { type: 'HOST_PAIR_REMAINING'; roomCode: string }
+  | { type: 'PLAYER_PAIR'; roomCode: string; action: PairAction; partnerId?: string }
+  | { type: 'TEAM_PICK' | 'TEAM_LOCK'; roomCode: string; questionId: string; questionStartedAt: number; optionIndex: number }
   | { type: 'HOST_START_GAME'; roomCode: string }
   | { type: 'HOST_BEGIN_SECTION'; roomCode: string }
   | { type: 'HOST_NEXT_QUESTION'; roomCode: string }
@@ -141,11 +195,14 @@ export type ClientMessage =
 export type ServerMessage = (
   | { type: 'TIME_SYNC'; clientSentAt: number; serverReceivedAt: number }
   | { type: 'ROOM_CREATED'; roomCode: string; room: GameRoom; resumeToken: string; hostToken: string }
+  | { type: 'TEAM_TURN'; turn: TeamTurn }
   | { type: 'ROOM_UPDATED'; room: GameRoom }
+  | { type: 'ROOM_PATCH'; patch: Partial<GameRoom>; removed: (keyof GameRoom)[] }
+  | { type: 'AUDIENCE_JOINED'; room: GameRoom }
   | { type: 'JOIN_SUCCESS'; roomCode: string; player: Player; room: GameRoom; resumeToken: string; hostToken?: string }
-  | { type: 'ROOM_RESUMED'; room: GameRoom; player?: Player; hostToken?: string }
+  | { type: 'ROOM_RESUMED'; room: GameRoom; player?: Player; teamTurn?: TeamTurn; hostToken?: string }
   | { type: 'SESSION_EXPIRED'; message: string }
-  | { type: 'PLAYER_JOINED'; player: Player }
+  | { type: 'PLAYER_JOINED'; player: Player; team?: Team }
   | { type: 'PLAYER_CONNECTION'; playerId: string; connected: boolean }
   | { type: 'ANSWER_PROGRESS'; answeredCount: number; questionIndex: number; startedAt: number }
   | { type: 'SELF_UPDATED'; player: Player }

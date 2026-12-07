@@ -1,10 +1,39 @@
+# v1.8.0 release candidate
+
+This archive contains the updated source. Read [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the 22-item status, build commands and limitations, and [VERIFICATION.md](VERIFICATION.md) for actual test output. The following legacy README describes the v1.7.1 baseline; some interface and implementation details have changed.
+
 # Xeno's Quiz Engine
 
 Live timed trivia for up to 60 players, with speed scoring, spreadsheet imports and host-only lobby music.
 
+## Version 1.7.1 — anonymous fill bots and bot duo testing
+
+- Players see ordinary nicknames and the same Solo/Duo labels as human entries. Player snapshots omit simulation flags and accuracy targets; host snapshots retain them. Bot IDs use the same format as human IDs. Human-only partner availability still applies, so this is not a guarantee that a player cannot infer an automated opponent.
+- In the host lobby, select **Duo Teams** or **Mixed Competitive**, add fill bots and open **Bot team testing**. Choose two bots and **Create duo**, or **Pair all remaining bots**. Use **Split duo** to undo a pair. Odd unpaired bots remain standalone simulated entries, even in Duo Teams. Human pairs are unaffected.
+- Each bot duo has one leaderboard entry, one final answer, one score and one rotating captain. The non-captain makes an independent random suggestion. A shared duo target governs the final answer, and can be set in **Fill bot accuracy**. Individual targets remain stored but are inactive while paired, and return when split. Global targets apply to each simulated entry and clear all overrides. Bot-only duos remain excluded from human calibration exports.
+- Bot grouping and accuracy changes are host-only and lobby-only. Pairings and shared targets survive a game restart; switching to Classic Solo removes teams.
+
+## Version 1.7 — co-op and fill bot targets
+
+Host a quiz and choose the **Game mode** in the lobby before starting.
+
+| Mode | How players compete |
+| --- | --- |
+| Classic Solo (default) | Each player taps once to submit and scores individually. |
+| Duo Teams | Two human teammates share a final answer, score and streak. |
+| Mixed Competitive | Duos and solo players share one leaderboard. Each solo has a virtual mirror that follows every pick and uses zero additional slots. |
+
+On their phones, players can **Find a partner** to match with another waiting player, or choose a teammate, send an invitation and accept it. In Duo Teams the host can also **Pair remaining players**. Mixed players can stay solo. Team rosters lock when the game starts.
+
+During a co-op question, tap an option to share it privately with your teammate. Both players can revise their picks. The captain selects the team's final option and chooses **Lock team answer**. Captaincy alternates by question. If the captain disconnects before locking, the connected teammate takes over. Server time at lock determines speed points. Correctness, points and standings appear on reveal. An unlocked answer earns zero and breaks the team streak. Refreshing the same tab restores the live draft or locked answer.
+
+Open **Fill bot accuracy** in the host lobby. Choose **All simulated entries**, one named solo bot, or a bot duo, enter a whole number from zero to the question count, then choose **Apply target**. For example, a target of 3 gives each selected bot exactly three correct answers across a completed 10-question quiz. Applying to all replaces individual overrides and covers bots added later. Clear a single bot's field to inherit the room setting. Clear the all-bots field for the original random accuracy (about 75% per question). Targets also work when the host reveals a question early.
+
+Fill bots are simulated opponents with their own leaderboard entries. Human teammates pair with other humans. At the podium, **Download match data** exports human picks, revisions, lock times and raw points as JSON before the room restarts. The current scoring multiplier is 1 for every entry. The export excludes fill bots and mirror copies.
+
 ## Version 1.6 — sections, bonus rounds and music questions
 
-The original blue/purple design remains. **v1.6** appears beside the app name so you can identify the updated copy.
+Version 1.6 introduced the section, bonus and music features below.
 
 ### Create a sectioned quiz
 
@@ -48,7 +77,7 @@ Stop the old server with **Ctrl+C**, replace the project files from this ZIP, an
 npm run dev -- --port 3001
 ```
 
-Open `http://localhost:3001` and check for **v1.6** in the header. This avoids an older copy already listening on port 3000. For production testing, use `npm run build` followed by `npm start -- --port 3001`.
+Open `http://localhost:3001` and check for **v1.7.1** in the header. This avoids an older copy already listening on port 3000. For production testing, use `npm run build` followed by `npm start -- --port 3001`.
 
 ## Previous release: version 1.5 — appearance and performance
 

@@ -37,7 +37,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentView, onNavigate }) => {
           <span className="w-8 h-8 rounded-lg bg-gradient-to-tr from-indigo-600 via-violet-500 to-amber-400 flex items-center justify-center text-white shadow-md shadow-indigo-500/20 text-base shrink-0">
             ⚡
           </span>
-          <span className="font-display leading-tight whitespace-normal sm:whitespace-nowrap">Xeno's Quiz Engine <small className="text-[10px] text-slate-500 font-normal">v1.6</small></span>
+          <span className="font-display leading-tight whitespace-normal sm:whitespace-nowrap">Xeno's Quiz Engine <small className="text-[10px] text-slate-500 font-normal">v1.7.1</small></span>
         </button>
 
         {/* Zone 2: 4-5 nav links, 1-2 word labels, single line */}

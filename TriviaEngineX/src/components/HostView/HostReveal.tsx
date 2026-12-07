@@ -68,7 +68,7 @@ export const HostReveal: React.FC<HostRevealProps> = ({ room, onShowLeaderboard 
 
   const fastestPlayerId = correctAnswers[0]?.[0];
   const fastestAnswerData = correctAnswers[0]?.[1];
-  const fastestPlayer = fastestPlayerId ? room.players[fastestPlayerId] : null;
+  const fastestPlayer = fastestPlayerId ? (room.teams ?? room.players)[fastestPlayerId] : null;
 
   return (
     <div className="max-w-5xl mx-auto px-4 py-6 flex flex-col gap-6">
